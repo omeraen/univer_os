@@ -42,3 +42,6 @@ core.*
 /Testing/
 /cmake-build-*/
 /.cache/clangd/
+
+# Local integration-test artifacts
+/tmp/
