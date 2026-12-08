@@ -45,7 +45,10 @@ line after the numeric fields.
 Outcomes are `DONE <exit-code>`, `CANCELLED`, `KILLED TIMEOUT` and
 `KILLED SIGNAL <number>`. A stale ticket or a completion from another
 connection receives `ERR STALE`. A duplicate queued or active ID receives
-`ERR DUPLICATE`. Malformed fields receive `ERR INVALID`.
+`ERR DUPLICATE`. Field-validation failures ordinarily receive `ERR INVALID`.
+For an initial `WORKER` registration, a missing, malformed, zero, or
+out-of-range capacity field currently receives `ERR VERB`; the connection
+closes after the reply.
 
 For example, a worker sends `WORKER 1` and `OFFER echo hello`. After a local
 producer sends `QUEUE T12-7 10 0 echo hello`, the worker receives a line such
@@ -60,14 +63,23 @@ the queue with their original age and order. A new attempt gets a fresh ticket.
 A lost completion can therefore cause another attempt. A worker can start
 again by reconnecting and registering its offers.
 
-`QUEUE` is a loopback-only handoff to exercise the dispatcher with IDs already
-issued by the job table. Its acknowledgement confirms admission to this
-in-memory dispatcher. For the final client `submit` path, the job-table owner
-must journal acceptance first, supply the issued ID to `dispatcher_enqueue` and
-repopulate queued work during recovery. The current `FINISH` path logs the
-outcome and releases the slot. Persistent output, terminal states, routing a
-running cancellation, and client `status`/`fetch` require the job-table and
-protocol integration. The worker owner supplies the executor for received jobs.
+`QUEUE` is a loopback-only test handoff using externally supplied job IDs.
+Its acknowledgement confirms admission to the in-memory dispatcher.
+Authoritative ID validation and durable admission are not integrated yet.
+The final client `submit` path must durably record acceptance before returning
+the issued ID to the client. The job-table and dispatcher owners must
+coordinate admission and repopulate queued work during recovery.
+
+The current `FINISH` path releases the slot, removes the in-memory assignment,
+and logs the outcome. The final integration must save output before recording
+a terminal state, persist that state before acknowledging completion, and
+coordinate slot release with the state transition.
+
+Queued cancellation currently exists only in the local scheduler. The
+dispatcher and server do not yet initiate queued or running cancellation.
+A `CANCELLED` outcome in `FINISH` reports an outcome; it does not initiate
+cancellation. Client `status` and `fetch`, persistent job states, output
+transfer, and the real worker executor also require integration.
 
 Frames are bounded at 4 KiB, including LF. The command can occupy up to 3,968
 bytes. One process supports 128 peer connections, 128 exact command offers per
@@ -88,9 +100,11 @@ measures waiting time. Priorities are recalculated at selection time, so there
 is no background polling thread. The selection scans the pending list in O(n)
 time.
 
-A persistent stream of new priority-9 labels cannot continually jump ahead of
-an older label after it reaches priority 9. This is the reason for both the
-aging and the FIFO tie-breaking rule.
+Among eligible jobs, a persistent stream of new priority-9 labels cannot
+continually jump ahead of an older label after it reaches priority 9. Aging
+does not make a job eligible for a worker that has not offered its command.
+The supported task set and compatibility with the course requirements need
+to be agreed on before final integration.
 
 ## Data and concurrency
 
@@ -152,9 +166,9 @@ It compiles into a temporary directory with strict warnings and exercises:
    explicit zero-capacity pause.
 4. Local reservation rollback with preserved aging and FIFO ordering.
 5. Invalid inputs, duplicate labels and stopping.
-6. Condition-variable wakeup on enqueue, available capacity, capacity changes,
-   rollback and stop.
-7. 200 distinct mock labels from eight concurrent producers and four consumers,
+6. Condition-variable wakeup on enqueue, available capacity and stop.
+7. Condition-variable wakeup on capacity changes and rollback.
+8. 200 distinct mock labels from eight concurrent producers and four consumers,
    under a three-slot local limit.
 
 The policy test uses an artificially accelerated 1,000 ms aging interval and
@@ -168,6 +182,8 @@ This trace demonstrates the algorithm, not the completed distributed system.
 Run `make check-dispatch` for the TCP suite. It checks priority and FIFO order,
 per-worker capacity, exact command delivery, stale and foreign reports,
 disconnect and reassignment, eight simultaneous client connections, fragmented
-frames, a silent peer, descriptor counts over 100 jobs, and port reuse after shutdown. The workers in
-this suite record received frames and report test outcomes. The final course
-trace uses the integrated client, worker and durable job table.
+frames, a silent peer, descriptor counts over 100 jobs, and port reuse after
+shutdown. The workers in this suite record received frames and report test
+outcomes. The eight scheduler tests and five TCP scenarios are independent
+component checks. The 13 numbered course acceptance checks and the final
+course trace require the integrated client, worker and durable job table.
