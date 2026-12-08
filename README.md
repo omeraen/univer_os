@@ -4,19 +4,22 @@
 - **Team leader:** TBD
 - **Team size:** 4
 
-This repository contains the project scaffold. The four members own the five required components below. Person 2, Person 3 and Person 4 are placeholders for the remaining team members' names.
+The team is building a distributed job runner for Ubuntu. The four members own the five required components below. Person 2, Person 3 and Person 4 are placeholders for the remaining team members' names.
 
 ## Component ownership
 
 | Required component | Owner | Files and responsibilities |
 | --- | --- | --- |
-| Scheduler and policy (Server & Scheduler) | **Ulugbek** | `src/server.c`, `src/scheduler/scheduler.c`, `include/scheduler.h`: server lifecycle, concurrent connections, job dispatch, worker slots and scheduling policy. |
+| Scheduler and policy (Server & Scheduler) | **Ulugbek** | `src/server.c`, `src/scheduler/`, `include/scheduler.h`, `include/dispatch.h`: server lifecycle, concurrent connections, job dispatch, worker slots and scheduling policy. |
 | Worker and limits | Person 2 | `src/worker/worker.c`, `src/worker/executor.c`, `include/executor.h`: worker communication, execution, output capture, timeouts, cancellation and process cleanup. |
 | Durability and recovery | Person 3 | `src/jobs/jobs.c`, `src/jobs/recovery.c`, `include/jobs.h`, `include/recovery.h`: job table, state transitions, unique IDs, persistence and crash recovery. |
 | Protocol and client | Person 4 | `src/client/client.c`, `src/protocol/protocol.c`, `include/protocol.h`: shared wire format and exact client CLI. |
 | Operations and report | Person 4 | `Makefile`, `README.md`, `tests/`, final `report.pdf`: builds, all 13 checks (including load and cleanup), repository and report. |
 
 `src/net.h` and `src/journal.h` are the instructor-provided helpers, kept unchanged. The journal is owned by Durability and recovery; the networking helper is shared.
+
+Build the server with `make server` and run its TCP integration tests with
+`make check-dispatch`. [Server and worker dispatch protocol](docs/scheduler.md)
 
 ## Working independently
 
