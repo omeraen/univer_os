@@ -1,4 +1,4 @@
-# Server target. Operations owns the final three-program build.
+# Server target. Operations owns the final three-program build
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra
 
