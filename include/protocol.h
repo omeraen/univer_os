@@ -1,1 +1,2 @@
-// Person 1: Define shared message formats and protocol functions.
+// Person 4 - Protocol and Client.
+// Declare the shared client/server/worker message formats and framing interfaces.

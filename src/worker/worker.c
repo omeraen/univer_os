@@ -1,1 +1,3 @@
-// Person 3: Execute commands, capture output, enforce timeouts, and clean up processes.
+// Person 2 - Worker and Limits.
+// Connect to the server, announce capacity K, receive jobs and report results.
+// Manage up to K concurrent jobs through the executor and shut down cleanly.

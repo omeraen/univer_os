@@ -2,6 +2,8 @@
 /worker
 /client
 /build/
+/jobs.log
+/out/
 *.o
 *.d
 *.a

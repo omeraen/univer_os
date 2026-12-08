@@ -1,1 +1,3 @@
-// Person 4: Track job states, handle cancellation, and process worker disconnections.
+// Person 3 - Durability and Recovery.
+// Own the job table, unique IDs, synchronized state transitions and cancellation.
+// Store job output before recording a final state; persist changes before applying them.
