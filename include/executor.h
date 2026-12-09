@@ -1,4 +1,4 @@
-// Person 2 - Worker and Limits.
+// Rustam - Worker and Limits.
 // Local job-execution, cancellation and cleanup interface.
 //
 // Typical use (one thread per running job):
