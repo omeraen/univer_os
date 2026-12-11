@@ -4,15 +4,15 @@
 - **Team leader:** TBD
 - **Team size:** 4
 
-The team is building a distributed job runner for Ubuntu. The four members own the five required components below. Person 2, Person 3 and Person 4 are placeholders for the remaining team members' names.
+The team is building a distributed job runner for Ubuntu. The four members own the five required components below. Ulugbek, Rustam and Otabek are identified below; Person 4 is a placeholder for the remaining team member's name.
 
 ## Component ownership
 
 | Required component | Owner | Files and responsibilities |
 | --- | --- | --- |
 | Scheduler and policy (Server & Scheduler) | **Ulugbek** | `src/server.c`, `src/scheduler/`, `include/scheduler.h`, `include/dispatch.h`: server lifecycle, concurrent connections, job dispatch, worker slots and scheduling policy. |
-| Worker and limits | Person 2 | `src/worker/worker.c`, `src/worker/executor.c`, `include/executor.h`: worker communication, execution, output capture, timeouts, cancellation and process cleanup. |
-| Durability and recovery | Person 3 | `src/jobs/jobs.c`, `src/jobs/recovery.c`, `include/jobs.h`, `include/recovery.h`: job table, state transitions, unique IDs, persistence and crash recovery. |
+| Worker and limits | **Rustam** | `src/worker/worker.c`, `src/worker/executor.c`, `include/executor.h`: worker communication, execution, output capture, timeouts, cancellation and process cleanup. |
+| Durability and recovery | **Otabek** | `src/jobs/jobs.c`, `src/jobs/recovery.c`, `include/jobs.h`, `include/recovery.h`: job table, state transitions, unique IDs, persistence and crash recovery. |
 | Protocol and client | Person 4 | `src/client/client.c`, `src/protocol/protocol.c`, `include/protocol.h`: shared wire format and exact client CLI. |
 | Operations and report | Person 4 | `Makefile`, `README.md`, `tests/`, final `report.pdf`: builds, all 13 checks (including load and cleanup), repository and report. |
 
@@ -26,7 +26,7 @@ Build the server with `make server` and run its TCP integration tests with
 - Agree on the message format, shared interfaces and state-transition API before implementing the modules.
 - Ulugbek owns server orchestration and scheduling; the job-table module is the only place that changes job states.
 - Rustam owns worker execution and its limits, and reports results through the agreed protocol.
-- Person 3 owns persistence and recovery. Output must be stored before a final state is recorded, and journal records must persist before a change is applied or acknowledged.
+- Otabek owns persistence and recovery. Output must be stored before a final state is recorded, and journal records must persist before a change is applied or acknowledged.
 - Person 4 owns protocol and client behavior, build/test tooling, and report assembly. Each component owner must supply real run logs and be able to explain or change their own code during the fair.
 
 ## Final delivery checklist

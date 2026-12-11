@@ -240,7 +240,7 @@ static void format_outcome(const exec_result_t *r, char *buf, size_t size)
     }
 }
 
-/* Interface point for Person 3: the captured output lives in res->output
+/* Interface point for Otabek: the captured output lives in res->output
  * (res->output_len bytes) until exec_result_free(). Today it is only counted;
  * persistence has to happen here, BEFORE FINISH is sent (see docs). */
 static void handle_output(const job_t *job, const exec_result_t *res)
