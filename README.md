@@ -1,37 +1,117 @@
-# SOC 3010 Operating Systems — Job Runner
+# SOC 3010 Operating Systems — Distributed Job Runner
 
-- **Team number:** TBD
-- **Team leader:** TBD
-- **Team size:** 4
+A small distributed command runner implemented in C. The server accepts jobs,
+selects an eligible worker using Priority Scheduling with Aging, and tracks each
+assignment with a unique attempt ticket. Workers execute commands in separate
+process groups, transfer their captured output, and report a terminal outcome.
+The client supports submission, status, cancellation, and result retrieval.
 
-The team is building a distributed job runner for Ubuntu. The four members own the five required components below. Person 2, Person 3 and Person 4 are placeholders for the remaining team members' names.
+## Build
 
-## Component ownership
+```sh
+make clean
+make -j3
+make check
+```
 
-| Required component | Owner | Files and responsibilities |
-| --- | --- | --- |
-| Scheduler and policy (Server & Scheduler) | **Ulugbek** | `src/server.c`, `src/scheduler/`, `include/scheduler.h`, `include/dispatch.h`: server lifecycle, concurrent connections, job dispatch, worker slots and scheduling policy. |
-| Worker and limits | Person 2 | `src/worker/worker.c`, `src/worker/executor.c`, `include/executor.h`: worker communication, execution, output capture, timeouts, cancellation and process cleanup. |
-| Durability and recovery | Person 3 | `src/jobs/jobs.c`, `src/jobs/recovery.c`, `include/jobs.h`, `include/recovery.h`: job table, state transitions, unique IDs, persistence and crash recovery. |
-| Protocol and client | Person 4 | `src/client/client.c`, `src/protocol/protocol.c`, `include/protocol.h`: shared wire format and exact client CLI. |
-| Operations and report | Person 4 | `Makefile`, `README.md`, `tests/`, final `report.pdf`: builds, all 13 checks (including load and cleanup), repository and report. |
+`make check` runs the scheduler component tests, TCP dispatch tests, integrated
+Worker/Server/Client tests, and executor/process-cleanup tests. The scripts
+`tests/self_check.sh` and `tests/load.sh` run the full clean-build suite and the
+TCP/integration suites respectively.
 
-`src/net.h` and `src/journal.h` are the instructor-provided helpers, kept unchanged. The journal is owned by Durability and recovery; the networking helper is shared.
+The build uses the system C compiler, POSIX threads, and Linux APIs. The source
+files `src/net.h` and `src/journal.h` are instructor-provided and are not
+modified.
 
-Build the server with `make server` and run its TCP integration tests with
-`make check-dispatch`. [Server and worker dispatch protocol](docs/scheduler.md)
+## Run
 
-## Working independently
+Start the server:
 
-- Agree on the message format, shared interfaces and state-transition API before implementing the modules.
-- Ulugbek owns server orchestration and scheduling; the job-table module is the only place that changes job states.
-- Rustam owns worker execution and its limits, and reports results through the agreed protocol.
-- Person 3 owns persistence and recovery. Output must be stored before a final state is recorded, and journal records must persist before a change is applied or acknowledged.
-- Person 4 owns protocol and client behavior, build/test tooling, and report assembly. Each component owner must supply real run logs and be able to explain or change their own code during the fair.
+```sh
+./server 5000
+```
 
-## Final delivery checklist
+Start one or more workers on the server's address:
 
-- `make` in the repository root builds `server`, `worker` and `client` on fresh Ubuntu 22.04 or 24.04 with `build-essential`; `make clean` removes the build outputs.
-- All 13 required checks pass. Run the server and worker on separate machines or virtual machines before the fair.
-- `src/journal.h` remains unchanged; runtime `jobs.log` and `out/` are ignored by Git.
-- Fill in the team number, leader and remaining owners above; prepare a root `report.pdf` of at most four pages using the six headings from Details 2.
+```sh
+./worker 127.0.0.1 5000
+./worker 127.0.0.1 5000 2
+```
+
+The worker syntax is `./worker <host> <port> [K]`. `K` is the maximum number of
+concurrent tasks and defaults to `1` (allowed range: 1–256). A worker loads its
+exact supported command lines from `worker.offers`, one command per line. Blank
+lines and lines beginning with `#` are ignored. Set `UNIVER_OS_OFFERS_FILE` to
+select another offer file. The default file is searched in the working
+directory and, when applicable, next to the worker executable. The worker
+registers every configured command with the server and independently checks
+each received `JOB` against the same local allow-list.
+
+Submit a job from a client machine:
+
+```sh
+./client submit 127.0.0.1 5000 30 5 "echo Hello"
+```
+
+The arguments after `submit` are `<host> <port> <timeout-seconds>
+<priority 0..9> <command>`. The command text must exactly match an OFFER
+registered by at least one connected worker.
+
+Inspect, cancel, and fetch a job:
+
+```sh
+./client status 127.0.0.1 5000 J1234-1
+./client cancel 127.0.0.1 5000 J1234-1
+./client fetch 127.0.0.1 5000 J1234-1
+```
+
+`fetch` writes the raw stored output to standard output. Redirect it to a file
+when the result is binary or should be retained:
+
+```sh
+./client fetch 127.0.0.1 5000 J1234-1 > result.bin
+```
+
+Worker stdout and stderr are captured through a shared pipe and stored as one
+byte stream, preserving the byte order observed by the executor. Results may
+contain NUL bytes and are transferred using an explicit 64-bit length, not a
+NUL-terminated string. The maximum retained result is 256 MiB per job. Output is
+committed before a final status is journaled and acknowledged.
+
+## Runtime data and configuration
+
+By default, the server stores durable job metadata in `jobs.log` and output
+files in `out/<job-id>.out` relative to its working directory. Configure paths
+with `UNIVER_OS_JOURNAL` and `UNIVER_OS_OUTPUT_DIR`. The server listens on all
+IPv4 interfaces by default; `UNIVER_OS_BIND_ADDR` selects a specific IPv4
+address. Use firewall rules and a trusted network when exposing the listener.
+
+The journal records accepted submissions and terminal outcomes. On restart,
+finished jobs and their saved results remain fetchable. Jobs without a durable
+FINISH record are restored to the queue; uncommitted final output and abandoned
+temporary files from incomplete transfers are removed. The output directory uses per-job filenames,
+non-following file opens, and atomic rename of completed temporary files.
+
+A graceful `SIGINT` or `SIGTERM` to a worker stops new assignments, kills each
+active process group with `SIGKILL`, sends its output and `FINISH` outcome
+`KILLED SIGNAL 9`, waits for server acknowledgements, then closes the TCP
+connection. Jobs held locally but not started are returned to the server queue.
+A server-side `cancel` request for a running job is forwarded to its owning
+worker; queued jobs can be cancelled directly.
+
+`QUEUE` remains a loopback-only protocol handoff intended for the dispatch test
+suite. Normal client submissions use `SUBMIT` and receive a server-generated
+job ID.
+
+## Implementation areas
+
+| Area | Files |
+| --- | --- |
+| Server and scheduling | `src/server.c`, `src/scheduler/dispatch.c`, `src/scheduler/scheduler.c`, `include/dispatch.h`, `include/scheduler.h` |
+| Worker and execution | `src/worker/worker.c`, `src/worker/executor.c`, `include/executor.h`, `worker.offers` |
+| Persistence and recovery | `src/jobs/jobs.c`, `src/jobs/recovery.c`, `include/jobs.h`, `include/recovery.h` |
+| Client and wire helpers | `src/client/client.c`, `src/protocol/protocol.c`, `include/protocol.h` |
+| Tests | `tests/test_scheduler.c`, `tests/test_dispatch.py`, `tests/test_executor.c`, `tests/test_worker.py` |
+
+For the network message formats and state transitions, see
+[docs/scheduler.md](docs/scheduler.md).

@@ -1,3 +1,7 @@
-# Person 4 - Operations and Report.
-# Test at least eight concurrent clients, a silent connection, and resource cleanup.
-# Check for zombie processes and file descriptor leaks under load.
+#!/bin/sh
+# Run the TCP concurrency/resource checks and complete Worker/Client integration.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo"
+python3 tests/test_dispatch.py ./server
+python3 tests/test_worker.py ./server ./worker ./client

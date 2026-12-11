@@ -1,189 +1,183 @@
-# Server and Scheduler — Ulugbek
+# Distributed Job Runner — server, scheduler, and wire protocol
 
-The queue ranks job IDs. The dispatcher associates each reservation with a
-connected worker and its exact command. The TCP server delivers that assignment
-and receives a completion for the same attempt.
+## Components
 
-## Implemented files
+- `src/server.c`: nonblocking IPv4 TCP listener, client protocol, worker
+  registration, dispatch loop, cancellation forwarding, output storage, and
+  journal/recovery integration.
+- `src/scheduler/scheduler.c`: priority queue, aging, FIFO tie-breaking,
+  capacity reservations, and queued cancellation.
+- `src/scheduler/dispatch.c`: job IDs, worker registrations, exact OFFER sets,
+  per-worker slots, attempt tickets, status, cancellation state, and reconnect
+  handling.
+- `src/worker/worker.c`: Worker CLI, offer registration and local validation,
+  task threads, request/reply serialization, cancellation, and graceful exit.
+- `src/worker/executor.c`: `/bin/sh -c` execution in a dedicated process group,
+  timeout, SIGKILL cancellation, child reaping, and combined output capture.
+- `src/jobs/` and `src/protocol/`: durable metadata/recovery and client-side
+  byte-exact stream helpers.
 
-- `include/scheduler.h`: public opaque scheduler interface.
-- `src/scheduler/scheduler.c`: queue, aging, synchronization and local capacity.
-- `include/dispatch.h` and `src/scheduler/dispatch.c`: worker registrations,
-  per-worker slots, assignment ownership and disconnect handling.
-- `src/server.c`: TCP listener, framing, dispatch loop and shutdown.
-- `tests/test_scheduler.c`: deterministic and concurrent component checks.
-- `tests/test_scheduler.sh`: standalone build and test script.
-- `tests/test_dispatch.py`: TCP integration checks with recording worker peers.
-
-## Running the server
+## Start-up and CLI
 
 ```sh
-make server
 ./server 5000
+./worker 192.0.2.10 5000       # K defaults to 1
+./worker 192.0.2.10 5000 4    # at most 4 concurrent jobs
 ```
 
-The listener binds all IPv4 interfaces by default. Set `UNIVER_OS_BIND_ADDR` to
-select an interface. Port 0 selects an available port and prints it in the startup
-line. `SIGTERM` wakes the event loop and closes the listener and connections.
+Worker accepts `./worker <host> <port> [K]`; valid port range is 1–65535 and
+valid K range is 1–256. `--help` displays usage. Worker loads up to 128 exact
+command strings from `worker.offers`, or from the path in
+`UNIVER_OS_OFFERS_FILE`. Every offer is sent to the server during registration.
+Each `JOB` is then checked locally with an exact string comparison. A job that
+does not match is rejected with `REQUEUE <id> <ticket>`; it is not executed.
 
-## Dispatch protocol for team integration
+The server binds all IPv4 addresses by default. `UNIVER_OS_BIND_ADDR` can
+restrict the bind address. Port `0` asks the OS for an available port and the
+server prints the selected port. `UNIVER_OS_JOURNAL` and
+`UNIVER_OS_OUTPUT_DIR` select the journal and result directory; defaults are
+`jobs.log` and `out/`.
 
-The worker opens one TCP connection and declares its capacity with `WORKER K`.
-It advertises each exact command it accepts with `OFFER`. Offers belong to that
-connection. The server preserves the command text, including quotes, pipes and
-repeated spaces. Each message ends in LF. The command occupies the rest of its
-line after the numeric fields.
+## Client commands
 
-| Sender | Message | Response |
+```sh
+./client submit <host> <port> <timeout-seconds> <priority-0..9> <command>
+./client status <host> <port> <job-id>
+./client cancel <host> <port> <job-id>
+./client fetch  <host> <port> <job-id>
+```
+
+Commands submitted by the client must exactly match an OFFER from at least one
+connected worker. A submitted command is journaled before it is admitted to
+the dispatch queue and before the client receives `OK SUBMIT <id>`. `QUEUE`
+is retained only as a loopback test handoff with caller-provided IDs.
+
+## Wire protocol
+
+Frames are newline-terminated UTF-8/ASCII headers (up to 4,095 bytes before LF).
+`OUTPUT` is the one binary payload: its header is followed by exactly the
+specified number of raw bytes. NUL bytes and embedded newlines in the payload
+have no framing meaning.
+
+### Worker to server
+
+| Message | Meaning | Response |
 | --- | --- | --- |
-| Worker | `WORKER <K>` | `OK WORKER` |
-| Registered worker | `OFFER <exact command>` | `OK OFFER`, including repeated offers |
-| Local producer | `QUEUE <issued-id> <timeout-seconds> <priority> <command>` | `OK QUEUE`, then the connection closes |
-| Server, when a slot is free | `JOB <id> <ticket> <timeout-seconds> <base-priority> <command>` | Worker reports the outcome using the same ID and ticket |
-| Worker owning the attempt | `FINISH <id> <ticket> <outcome>` | `OK FINISH` and one slot becomes available |
+| `WORKER <K>` | Register worker capacity | `OK WORKER` |
+| `OFFER <exact command>` | Register one supported command | `OK OFFER` |
+| `OUTPUT <id> <ticket> <byte-count>\n<bytes>` | Transfer captured output for this attempt | `OK OUTPUT` |
+| `FINISH <id> <ticket> <outcome>` | Commit terminal result and release slot | `OK FINISH` |
+| `REQUEUE <id> <ticket>` | Reject an assignment and release its reservation | `OK REQUEUE` |
 
-Outcomes are `DONE <exit-code>`, `CANCELLED`, `KILLED TIMEOUT` and
-`KILLED SIGNAL <number>`. A stale ticket or a completion from another
-connection receives `ERR STALE`. A duplicate queued or active ID receives
-`ERR DUPLICATE`. Field-validation failures ordinarily receive `ERR INVALID`.
-For an initial `WORKER` registration, a missing, malformed, zero, or
-out-of-range capacity field currently receives `ERR VERB`; the connection
-closes after the reply.
+Allowed terminal outcomes include `DONE <exit-code>`, `CANCELLED`,
+`KILLED TIMEOUT`, and `KILLED SIGNAL <number>`. The server validates that the
+worker owns the current ID/ticket. An old ticket or a different worker cannot
+finish or requeue an assignment.
 
-For example, a worker sends `WORKER 1` and `OFFER echo hello`. After a local
-producer sends `QUEUE T12-7 10 0 echo hello`, the worker receives a line such
-as `JOB T12-7 1 10 0 echo hello`. It returns `FINISH T12-7 1 DONE 0` using the
-actual ticket from that line.
+### Server to worker
 
-At startup the dispatch capacity is zero. For each free slot the queue picks the
-highest effective priority among the commands that worker accepts. Equal
-priorities preserve FIFO order. The event loop rotates among compatible workers
-with free slots. Disconnecting returns that connection's outstanding jobs to
-the queue with their original age and order. A new attempt gets a fresh ticket.
-A lost completion can therefore cause another attempt. A worker can start
-again by reconnecting and registering its offers.
+| Message | Meaning |
+| --- | --- |
+| `JOB <id> <ticket> <timeout> <base-priority> <command>` | Assignment of one attempt |
+| `CANCEL <id> <ticket>` | Stop the matching active attempt |
 
-`QUEUE` is a loopback-only test handoff using externally supplied job IDs.
-Its acknowledgement confirms admission to the in-memory dispatcher.
-Authoritative ID validation and durable admission are not integrated yet.
-The final client `submit` path must durably record acceptance before returning
-the issued ID to the client. The job-table and dispatcher owners must
-coordinate admission and repopulate queued work during recovery.
+The server never relies solely on a job ID to identify a running attempt: the
+monotonically assigned ticket must also match. Worker maps active executor
+objects by both values. Queued jobs can be cancelled at the server. For a
+running job, the server forwards `CANCEL`; Worker calls `exec_job_cancel()` on
+the corresponding executor object, which sends SIGKILL to the process group
+and reaps the child. The Worker then transfers output and sends FINISH with
+`CANCELLED`. Duplicate cancellation requests are idempotently acknowledged
+while the first cancellation is in flight; cancellation of terminal jobs is
+rejected. If the owning worker disconnects during cancellation, its reservation
+is released and the job returns to the queue with a fresh ticket.
 
-The current `FINISH` path releases the slot, removes the in-memory assignment,
-and logs the outcome. The final integration must save output before recording
-a terminal state, persist that state before acknowledging completion, and
-coordinate slot release with the state transition.
+### Client to server
 
-Queued cancellation currently exists only in the local scheduler. The
-dispatcher and server do not yet initiate queued or running cancellation.
-A `CANCELLED` outcome in `FINISH` reports an outcome; it does not initiate
-cancellation. Client `status` and `fetch`, persistent job states, output
-transfer, and the real worker executor also require integration.
+| Message | Meaning | Response |
+| --- | --- | --- |
+| `SUBMIT <timeout> <priority> <command>` | Create a server-ID job | `OK SUBMIT <id>` |
+| `STATUS <id>` | Read in-memory/recovered status | `STATUS QUEUED`, `STATUS RUNNING`, or `STATUS FINISHED <outcome>` |
+| `CANCEL <id>` | Cancel queued or running job | `OK CANCELLED` or `OK CANCEL REQUESTED` |
+| `FETCH <id>` | Fetch a finished result | `OUTPUT <byte-count>\n<bytes>` |
 
-Frames are bounded at 4 KiB, including LF. The command can occupy up to 3,968
-bytes. One process supports 128 peer connections, 128 exact command offers per
-worker and 4,096 queued plus active jobs. A free worker can receive further
-assignments while its earlier jobs run, up to its declared `K`.
+`FETCH` is available only after the job has a terminal status. Client copies
+exactly the announced length to standard output, so output may be binary.
 
-## Policy
+## Output commit and crash recovery
 
-The policy is non-preemptive **Priority with Aging**:
+Worker captures stdout and stderr through the executor's combined pipe. It
+sends `OUTPUT` before `FINISH`; output uses an explicit 64-bit byte count and
+may span many TCP reads/writes. The server writes the payload to a temporary
+file in the configured output directory, validates ID and ticket, fsyncs it,
+and atomically renames it to `<id>.out`. Only after this commit does the server
+append the durable FINISH record, mark the job terminal, release the worker
+slot, and acknowledge FINISH. The default and maximum retained output size is
+256 MiB per job.
+
+The server stores output separately from journal metadata. IDs are restricted
+to alphanumeric characters, `-`, and `_`; output files are opened relative to
+a pre-opened directory with `O_NOFOLLOW`. Temporary files use the job ID and
+attempt ticket and are committed with `renameat`, preventing path traversal and
+cross-job filename collisions.
+
+On startup the journal is replayed. Accepted jobs with a FINISH record are
+restored as terminal and keep their saved output. Accepted jobs without FINISH
+are restored to the queue; an uncommitted output file for such a job is
+removed. Abandoned ticket-specific temporary transfer files are cleaned during
+startup as well. This covers interrupted assignments and requeues them for
+another worker. Journal admission is recorded before acknowledging SUBMIT.
+
+## Worker shutdown
+
+On SIGINT or SIGTERM, Worker stops dispatching new work. Every active executor
+is cancelled via `exec_job_cancel()`; this kills the entire process group with
+SIGKILL and waits for the child to be reaped. Jobs received but not yet started
+are sent back with REQUEUE. For each active job, Worker sends OUTPUT followed
+by `FINISH ... KILLED SIGNAL 9` and waits for server acknowledgements. The TCP
+connection remains open until all in-flight results are acknowledged. If the
+connection is already lost, Worker does not attempt to send FINISH; the server
+requeues outstanding assignments when it observes the disconnect.
+
+## Scheduling policy and bounds
+
+The scheduling policy is non-preemptive **Priority with Aging**:
 
 ```text
 effective_priority = min(9, base_priority + floor(wait_ms / aging_interval_ms))
 ```
 
-Higher numbers run first. Equal effective priorities are selected in FIFO
-submission order. The default aging interval is 5,000 ms; a monotonic clock
-measures waiting time. Priorities are recalculated at selection time, so there
-is no background polling thread. The selection scans the pending list in O(n)
-time.
+Higher values run first. Equal effective priorities preserve FIFO submission
+order. The default aging interval is 5,000 ms and waiting time uses a monotonic
+clock. Selection recalculates aging when a worker slot becomes available;
+aging never overrides an OFFER compatibility constraint.
 
-Among eligible jobs, a persistent stream of new priority-9 labels cannot
-continually jump ahead of an older label after it reaches priority 9. Aging
-does not make a job eligible for a worker that has not offered its command.
-The supported task set and compatibility with the course requirements need
-to be agreed on before final integration.
+Current limits: 128 TCP peers, 128 offers per worker, 256 worker slots per
+connection, 4,096 queued/running jobs, 3,968 bytes for command text, and
+256 MiB of retained output per job. Completed job metadata and result files are
+retained so STATUS and FETCH continue to work after completion and server
+restart.
 
-## Data and concurrency
-
-```text
-                    mutex
-     pending labels ----- atomically select ----- active local tickets
-           ^                                          |
-           |                                          v
-        enqueue                                 finish / free slot
-                          condition variable
-```
-
-- Pending and active lists contain only bounded IDs and priority metadata.
-- A mutex protects both lists, counts, and the adjustable local capacity limit.
-- Selection and reserving a local slot happen in the same critical section,
-  preventing duplicate selections and overbooking.
-- A local ticket is different from a persistent job ID. Releasing an old ticket
-  a second time returns `SCHED_NOT_FOUND` and does not change capacity.
-- `scheduler_requeue(ticket)` reverses a local reservation. It keeps the
-  original queue order and waiting timestamp, frees the local slot, and
-  invalidates the old ticket. This is different from finishing and enqueueing
-  a new label.
-- `scheduler_set_capacity()` changes the process-local slot limit. An explicit
-  zero pauses selection; reductions never revoke existing tickets. When active
-  tickets exceed the reduced limit, free slots are reported as zero.
-- `scheduler_wait_take()` waits on a condition variable while the queue is empty
-  or all local slots are occupied. Enqueue, finish, rollback, capacity changes
-  and stop can wake waiters; the predicate is rechecked in a loop every time.
-- Cancelling a pending label removes it from the queue. An already-selected
-  label returns `SCHED_BUSY`; this scheduler does not control processes.
-- `scheduler_stop()` wakes waiting threads and prevents new selections.
-  Call it from ordinary thread context; it is not async-signal-safe.
-  Existing tickets can be released or returned during local cleanup. Destroy
-  the object only after all its users have exited.
-
-The capacity is an adjustable, process-local limit, not a network worker
-registry. A zero capacity in the creation configuration still means the
-default (one); use `scheduler_set_capacity(s, 0)` for an explicit pause.
-The durable job table remains separate and is the authoritative owner of
-persistent job IDs and states.
-
-## Independent tests
-
-On Linux, run:
+## Tests
 
 ```sh
-./tests/test_scheduler.sh
-# Optional checks (require the corresponding sanitizer runtime):
-SANITIZE=address ./tests/test_scheduler.sh
-SANITIZE=1 ./tests/test_scheduler.sh  # address + undefined behavior
+make clean && make -j3 && make check
+SANITIZE=1 ./tests/test_scheduler.sh
 ```
 
-The script uses only a C compiler, POSIX threads and standard Linux utilities.
-It compiles into a temporary directory with strict warnings and exercises:
+`make check` runs:
 
-1. Higher-priority selection, FIFO ties and aging.
-2. Local capacity, pending cancellation and stale-ticket rejection.
-3. Dynamic capacity, including shrinking below the active count and an
-   explicit zero-capacity pause.
-4. Local reservation rollback with preserved aging and FIFO ordering.
-5. Invalid inputs, duplicate labels and stopping.
-6. Condition-variable wakeup on enqueue, available capacity and stop.
-7. Condition-variable wakeup on capacity changes and rollback.
-8. 200 distinct mock labels from eight concurrent producers and four consumers,
-   under a three-slot local limit.
-
-The policy test uses an artificially accelerated 1,000 ms aging interval and
-a deterministic clock. Its real component-test trace includes:
-
-```text
-aging trace: at 8000 ms, old-low base=1 effective=9 selected before the newer priority-9 label
-```
-
-This trace demonstrates the algorithm, not the completed distributed system.
-Run `make check-dispatch` for the TCP suite. It checks priority and FIFO order,
-per-worker capacity, exact command delivery, stale and foreign reports,
-disconnect and reassignment, eight simultaneous client connections, fragmented
-frames, a silent peer, descriptor counts over 100 jobs, and port reuse after
-shutdown. The workers in this suite record received frames and report test
-outcomes. The eight scheduler tests and five TCP scenarios are independent
-component checks. The 13 numbered course acceptance checks and the final
-course trace require the integrated client, worker and durable job table.
+1. Eight deterministic/concurrent scheduler component scenarios, including
+   aging, FIFO, cancellation, capacity adjustment, wakeups, and 200 jobs from
+   concurrent producers/consumers.
+2. Five TCP dispatch scenarios covering priority/FIFO, K=1/K=2, exact offers,
+   stale/foreign tickets, disconnect/reassignment, fragmented input, silent
+   peers, concurrent submissions, descriptor cleanup, and port reuse.
+3. Integrated Worker/Server/Client checks for both CLI forms, invalid input,
+   byte-exact stdout/stderr and binary FETCH, multi-megabyte transfer, parallel
+   K-limited execution, queued/running/repeated cancellation, worker disconnect
+   during cancellation, SIGTERM completion, independent OFFER rejection, and
+   journal recovery for finished and unfinished jobs.
+4. Executor tests for command exit codes, stderr, pipelines, timeout, process
+   group cleanup, cancellation before/during run, large output, API misuse, and
+   repeated executions without descriptor or child leaks.

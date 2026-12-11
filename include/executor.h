@@ -23,7 +23,7 @@
 
 /* Captured output above this many bytes is drained but discarded, and
  * exec_result_t.output_truncated is set. Change with exec_job_set_output_limit. */
-#define EXEC_DEFAULT_MAX_OUTPUT ((size_t)64 * 1024 * 1024)
+#define EXEC_DEFAULT_MAX_OUTPUT ((size_t)256 * 1024 * 1024)
 
 typedef struct exec_job exec_job_t; /* opaque handle */
 

@@ -94,8 +94,10 @@ class Service:
 
 @contextmanager
 def server(binary, port=0):
-    with tempfile.TemporaryFile() as log, ExitStack() as connections:
-        env = {**os.environ, "UNIVER_OS_BIND_ADDR": "127.0.0.1"}
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryDirectory(prefix="job-runner-") as data_dir, ExitStack() as connections:
+        env = {**os.environ, "UNIVER_OS_BIND_ADDR": "127.0.0.1",
+               "UNIVER_OS_JOURNAL": os.path.join(data_dir, "jobs.log"),
+               "UNIVER_OS_OUTPUT_DIR": os.path.join(data_dir, "out")}
         proc = subprocess.Popen([binary, str(port)], stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
             deadline = time.monotonic() + 3

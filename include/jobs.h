@@ -1,3 +1,10 @@
-// Person 3 - Durability and Recovery.
-// Declare job records, states, unique-ID generation, and the job-table interface.
-// All job-state changes must go through the shared transition API.
+#ifndef OS_JOB_RUNNER_JOBS_H
+#define OS_JOB_RUNNER_JOBS_H
+
+/* Durable metadata records. Output bytes are stored separately in out/<id>.out. */
+int jobs_journal_submit(int journal_fd, const char *id, unsigned timeout_s,
+                         unsigned priority, const char *command);
+int jobs_journal_finish(int journal_fd, const char *id, const char *outcome);
+int jobs_journal_drop(int journal_fd, const char *id);
+
+#endif
