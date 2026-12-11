@@ -25,7 +25,7 @@ Build the server with `make server` and run its TCP integration tests with
 
 - Agree on the message format, shared interfaces and state-transition API before implementing the modules.
 - Ulugbek owns server orchestration and scheduling; the job-table module is the only place that changes job states.
-- Person 2 owns worker execution and its limits, and reports results through the agreed protocol.
+- Rustam owns worker execution and its limits, and reports results through the agreed protocol.
 - Person 3 owns persistence and recovery. Output must be stored before a final state is recorded, and journal records must persist before a change is applied or acknowledged.
 - Person 4 owns protocol and client behavior, build/test tooling, and report assembly. Each component owner must supply real run logs and be able to explain or change their own code during the fair.
 
