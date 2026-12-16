@@ -41,10 +41,10 @@ server prints the selected port. `UNIVER_OS_JOURNAL` and
 ## Client commands
 
 ```sh
-./client submit <host> <port> <timeout-seconds> <priority-0..9> <command>
-./client status <host> <port> <job-id>
-./client cancel <host> <port> <job-id>
-./client fetch  <host> <port> <job-id>
+./client <host> <port> submit "<command>" <timeout-seconds> [priority-0..9]
+./client <host> <port> status <job-id>
+./client <host> <port> cancel <job-id>
+./client <host> <port> fetch  <job-id>
 ```
 
 Commands submitted by the client must exactly match an OFFER from at least one

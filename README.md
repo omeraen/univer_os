@@ -50,26 +50,27 @@ each received `JOB` against the same local allow-list.
 Submit a job from a client machine:
 
 ```sh
-./client submit 127.0.0.1 5000 30 5 "echo Hello"
+./client 127.0.0.1 5000 submit "echo Hello" 30 5
 ```
 
-The arguments after `submit` are `<host> <port> <timeout-seconds>
-<priority 0..9> <command>`. The command text must exactly match an OFFER
-registered by at least one connected worker.
+The client syntax is `./client <host> <port> <verb> ...`. For `submit`, the
+arguments are `"<command>" <timeout-seconds> [priority 0..9]` (`priority`
+defaults to `0`). The command text must exactly match an OFFER registered by at
+least one connected worker.
 
 Inspect, cancel, and fetch a job:
 
 ```sh
-./client status 127.0.0.1 5000 J1234-1
-./client cancel 127.0.0.1 5000 J1234-1
-./client fetch 127.0.0.1 5000 J1234-1
+./client 127.0.0.1 5000 status J1234-1
+./client 127.0.0.1 5000 cancel J1234-1
+./client 127.0.0.1 5000 fetch J1234-1
 ```
 
 `fetch` writes the raw stored output to standard output. Redirect it to a file
 when the result is binary or should be retained:
 
 ```sh
-./client fetch 127.0.0.1 5000 J1234-1 > result.bin
+./client 127.0.0.1 5000 fetch J1234-1 > result.bin
 ```
 
 Worker stdout and stderr are captured through a shared pipe and stored as one
