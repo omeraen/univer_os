@@ -114,7 +114,13 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
     char *record = NULL;
     size_t used = 0, remaining = 0;
     int result = 0;
-    while (journal_next(fd, line, sizeof line)) {
+    /* A read error must not turn an incomplete replay into a new QUEUED record. */
+    for (;;) {
+        errno = 0;
+        if (!journal_next(fd, line, sizeof line)) {
+            if (errno) result = -1;
+            break;
+        }
         char *rest = line;
         /* A crash can leave a BEGIN with only some of its PART lines.
          * The next ordinary record or BEGIN starts afresh. */
@@ -159,6 +165,9 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
                 break;
             }
             if (serial > highest_id) highest_id = serial;
+        } else if (!strcmp(verb, "STATE") && rest) {
+            if (!strcmp(rest, "RUNNING")) dispatcher_replay_state(dispatcher, id, DISPATCH_RUNNING);
+            if (!strcmp(rest, "QUEUED")) dispatcher_replay_state(dispatcher, id, DISPATCH_QUEUED);
         } else if (!strcmp(verb, "FINISH")) {
             if (valid_outcome(rest)) dispatcher_replay_finish(dispatcher, id, rest);
         } else if (!strcmp(verb, "DROP") && !rest) {

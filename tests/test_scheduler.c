@@ -165,7 +165,9 @@ static void test_validation(void)
 
 static void test_duplicate_ids(void)
 {
-    dispatcher_t *d = dispatcher_create();
+    FILE *journal = tmpfile();
+    assert(journal != NULL);
+    dispatcher_t *d = dispatcher_create(fileno(journal));
     dispatch_worker_t *worker;
     dispatch_assignment_t job;
     assert(d != NULL);
@@ -176,6 +178,7 @@ static void test_duplicate_ids(void)
     assert(job.selection.base_priority == 3 && strcmp(job.command, "true") == 0);
     assert(dispatcher_enqueue(d, "T1-1", 10, 9, "false") == SCHED_DUPLICATE);
     dispatcher_destroy(d);
+    fclose(journal);
     puts("PASS dispatcher rejects duplicate queued and running IDs");
 }
 

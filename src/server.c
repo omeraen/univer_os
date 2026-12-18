@@ -153,7 +153,11 @@ static void drop(struct peer *p)
     if (p->fd < 0) return;
     if (p->worker) {
         printf("worker disconnected fd=%d\n", p->fd);
-        dispatcher_disconnect(p->worker);
+        if (dispatcher_disconnect(p->worker) != SCHED_OK) {
+            /* Keep the lost worker's unfinished attempts for startup recovery. */
+            fprintf(stderr, "server: cannot requeue disconnected worker's jobs\n");
+            exit(EXIT_FAILURE);
+        }
     }
     close_payload(p);
     if (p->fetch_fd >= 0) close(p->fetch_fd);
@@ -186,6 +190,15 @@ static void reply(struct peer *p, const char *format, ...)
     p->to_send += (size_t)size;
 }
 
+static void journal_error(struct peer *p)
+{
+    /* Trim a partial write before the next append, just as at startup. */
+    int fd = journal_open(journal_path);
+    if (fd < 0) { perror("journal_open"); exit(EXIT_FAILURE); }
+    close(fd);
+    if (p) reply(p, "ERR JOURNAL\n");
+}
+
 static void result_reply(struct peer *p, sched_result_t result, const char *success)
 {
     switch (result) {
@@ -194,6 +207,7 @@ static void result_reply(struct peer *p, sched_result_t result, const char *succ
     case SCHED_DUPLICATE: reply(p, "ERR DUPLICATE\n"); break;
     case SCHED_NOT_FOUND: reply(p, "ERR STALE\n"); break;
     case SCHED_INVALID:   reply(p, "ERR INVALID\n"); break;
+    case SCHED_JOURNAL_ERROR: journal_error(p); break;
     default:              reply(p, "ERR INTERNAL\n"); break;
     }
 }
@@ -302,7 +316,7 @@ static void handle_finish(dispatcher_t *d, struct peer *p, char *rest)
     close(saved_fd);
     /* The journal is made durable before the attempt becomes terminal. */
     if (jobs_journal_finish(journal_fd, id, rest) < 0) {
-        reply(p, "ERR JOURNAL\n");
+        journal_error(p);
         return;
     }
     sched_result_t result = dispatcher_finish(p->worker, id, ticket, rest);
@@ -315,7 +329,7 @@ static void cancel_queued(dispatcher_t *d, struct peer *p, const char *id)
 {
     if (store_empty_output(id) < 0) { reply(p, "ERR OUTPUT\n"); return; }
     if (jobs_journal_finish(journal_fd, id, "CANCELLED") < 0) {
-        reply(p, "ERR JOURNAL\n");
+        journal_error(p);
         return;
     }
     dispatch_job_info_t info;
@@ -426,7 +440,7 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
         char id[SCHED_JOB_ID_BYTES];
         snprintf(id, sizeof id, JOB_ID_PREFIX "%" PRIu64, next_job_id++);
         if (jobs_journal_submit(journal_fd, id, (unsigned)seconds, (unsigned)value, rest) < 0) {
-            reply(p, "ERR JOURNAL\n");
+            journal_error(p);
             return;
         }
         sched_result_t result = dispatcher_enqueue(d, id, (unsigned)seconds,
@@ -533,6 +547,7 @@ static bool assign_one(struct peer *p)
     dispatch_assignment_t assignment;
     sched_result_t result = dispatcher_next(p->worker, &assignment);
     if (result == SCHED_NO_WORK) return false;
+    if (result == SCHED_JOURNAL_ERROR) { journal_error(NULL); return false; }
     if (result != SCHED_OK) { drop(p); return false; }
     const sched_selection_t *s = &assignment.selection;
     printf("job assigned id=%s worker=%d ticket=%" PRIu64 " base=%u effective=%u\n",
@@ -692,7 +707,7 @@ int main(int argc, char **argv)
     if (listener < 0 || getsockname(listener, (struct sockaddr *)&address, &length) < 0) {
         perror("listener"); return 1;
     }
-    dispatcher_t *d = dispatcher_create();
+    dispatcher_t *d = dispatcher_create(journal_fd);
     if (!d) { perror("dispatcher_create"); return 1; }
     if (recovery_replay(journal_path, d, output_dir_fd, &next_job_id) < 0) {
         fprintf(stderr, "server: journal recovery incomplete\n");

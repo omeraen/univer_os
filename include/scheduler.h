@@ -19,7 +19,8 @@ typedef enum {
     SCHED_INVALID,
     SCHED_NO_MEMORY,
     SCHED_ID_EXHAUSTED,
-    SCHED_SYSTEM_ERROR
+    SCHED_SYSTEM_ERROR,
+    SCHED_JOURNAL_ERROR
 } sched_result_t;
 
 typedef struct {
@@ -29,6 +30,11 @@ typedef struct {
     /* Optional monotonic clock for deterministic tests. */
     uint64_t (*clock_ms)(void *context);
     void *clock_context;
+
+    /* Runs after selection, before removing the job or issuing its ticket.
+     * An error leaves the queue untouched. Must not mutate the scheduler. */
+    sched_result_t (*before_take)(void *context, const char *job_id);
+    void *take_context;
 } scheduler_config_t;
 
 /* Opaque local metadata, not a command or an execution request. */

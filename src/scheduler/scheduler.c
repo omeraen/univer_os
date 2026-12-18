@@ -28,6 +28,8 @@ struct scheduler {
     uint64_t aging_interval_ms;
     uint64_t (*clock_ms)(void *);
     void *clock_context;
+    sched_result_t (*before_take)(void *, const char *);
+    void *take_context;
 };
 
 static uint64_t monotonic_ms(void *context)
@@ -111,6 +113,10 @@ scheduler_t *scheduler_create(const scheduler_config_t *config)
     s->clock_ms = config != NULL && config->clock_ms != NULL
         ? config->clock_ms : monotonic_ms;
     s->clock_context = config != NULL ? config->clock_context : NULL;
+    if (config) {
+        s->before_take = config->before_take;
+        s->take_context = config->take_context;
+    }
     s->next_order = s->next_ticket = 1;
 
     return s;
@@ -186,6 +192,10 @@ sched_result_t scheduler_try_take(scheduler_t *s, sched_selection_t *out)
     }
 
     queued_job_t *job = *best;
+    if (s->before_take) {
+        sched_result_t r = s->before_take(s->take_context, job->id);
+        if (r != SCHED_OK) return r;
+    }
     *best = job->next;
     job->ticket = s->next_ticket++;
     job->next = s->active;

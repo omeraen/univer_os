@@ -185,7 +185,9 @@ def output_before_finish(binary):
         assert retry.id == job_id and retry.ticket != job.ticket
         worker.finish_only(retry, expected="ERR OUTPUT")
         s.request(f"FETCH {job_id}", "ERR NOT READY")
-        assert "FINISH" not in (Path(data) / "jobs.log").read_text()
+        assert (Path(data) / "jobs.log").read_text().splitlines() == [
+            f"SUBMIT {job_id} 10 0 true", f"STATE {job_id} RUNNING",
+            f"STATE {job_id} QUEUED", f"STATE {job_id} RUNNING"]
         worker.finish(retry)
         s.request(f"FETCH {job_id}", "OUTPUT 0")
     print("PASS server-generated IDs and mandatory OUTPUT for each attempt, including empty output")
@@ -193,7 +195,7 @@ def output_before_finish(binary):
 
 def disconnect_and_retry(binary):
     command = "sleep 4"
-    with server(binary) as s:
+    with tempfile.TemporaryDirectory() as data, server(binary, data_dir=data) as s:
         a = s.worker(2)
         ids = [s.submit(command) for _ in range(2)]
         originals = [a.job(), a.job()]
@@ -209,6 +211,9 @@ def disconnect_and_retry(binary):
             b.finish_only(old, expected="ERR STALE")
             b.finish(retried)
         b.finish(own)
+        records = (Path(data) / "jobs.log").read_text().splitlines()
+        assert sorted(r for r in records if r.endswith(" QUEUED")) == [
+            f"STATE {job_id} QUEUED" for job_id in ids]
     print("PASS disconnect requeues only outstanding tickets, preserves FIFO, rejects stale completions")
 
 
@@ -342,9 +347,12 @@ def journal_replay(binary):
                       "FINISH T1-2 DONE 0\nFINISH T1-2 CANCELLED\n"
                       "DROP T1-2000\nSUBMIT T1-2000 10 9 echo duplicate\nFINISH T1-2000 DONE 0\n"
                       "SUBMIT T1-4 10 3 echo second\n"
+                      "STATE T1-4 RUNNING\nSTATE T1-4 QUEUED\n"
                       "SUBMIT T1-5000 0 1 invalid\n"
                       "SUBMIT T1-5 10 8 echo urgent\n")
+        size = journal.stat().st_size
         with server(binary, data_dir=data) as s:
+            assert journal.stat().st_size == size
             assert not (out / "T1-8.out").exists()
             assert (out / "T1-2.out").read_bytes() == b"saved"
             s.request("STATUS T1-8", "STATUS QUEUED")

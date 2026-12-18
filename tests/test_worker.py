@@ -252,11 +252,18 @@ def check_crash_recovery():
             assert worker.wait_line(rf"start id={b} ", timeout=2)
             check(status(env, port, b) == f"{b} RUNNING" and status(env, port, c) == f"{c} QUEUED",
                   "one completed, one running and one queued when the server dies")
+            journal = Path(env["UNIVER_OS_JOURNAL"])
+            before = [f"SUBMIT {a} 10 0 echo a", f"STATE {a} RUNNING", f"FINISH {a} DONE 0",
+                      f"SUBMIT {b} 20 0 sleep 4", f"STATE {b} RUNNING", f"SUBMIT {c} 10 0 echo c"]
+            check(journal.read_text().splitlines() == before,
+                  "the live journal distinguishes the running job from the queued job")
             server.stop(signal.SIGKILL)
             worker.stop()
             server, _ = start_server(env, port)
             check(all(status(env, port, j) == f"{j} QUEUED" for j in (b, c)),
                   "both unfinished jobs return to the queue")
+            check(journal.read_text().splitlines() == before + [f"STATE {b} QUEUED"],
+                  "restart records only the interrupted attempt's return to the queue")
             worker, _ = start_worker(env, port, 1)
             first = worker.wait_line(r"worker: start id=", timeout=2)
             check(first and first.startswith(f"worker: start id={b} "),

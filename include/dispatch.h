@@ -30,7 +30,8 @@ typedef struct {
     char outcome[64];
 } dispatch_job_info_t;
 
-dispatcher_t *dispatcher_create(void);
+/* The caller keeps journal_fd open until dispatcher_destroy. */
+dispatcher_t *dispatcher_create(int journal_fd);
 void dispatcher_destroy(dispatcher_t *dispatcher);
 sched_result_t dispatcher_enqueue(dispatcher_t *dispatcher, const char *id,
                                   unsigned timeout_s, unsigned priority,
@@ -51,7 +52,9 @@ sched_result_t dispatcher_mark_output_saved(dispatch_worker_t *worker,
 sched_result_t dispatcher_cancel(dispatcher_t *dispatcher, const char *id,
                                  dispatch_job_info_t *info);
 bool dispatcher_owns(dispatch_worker_t *worker, const char *id, uint64_t ticket);
-void dispatcher_disconnect(dispatch_worker_t *worker);
+/* On failure the dispatcher retains ownership of the worker and its
+ * outstanding assignments until a retry or dispatcher_destroy. */
+sched_result_t dispatcher_disconnect(dispatch_worker_t *worker);
 
 /* Startup only, on a fresh dispatcher. Apply validated records in order, then
  * call dispatcher_replay_next until SCHED_NO_WORK before accepting workers.
@@ -59,6 +62,7 @@ void dispatcher_disconnect(dispatch_worker_t *worker);
 sched_result_t dispatcher_replay_submit(dispatcher_t *dispatcher, const char *id,
                                         unsigned timeout_s, unsigned priority,
                                         const char *command);
+void dispatcher_replay_state(dispatcher_t *dispatcher, const char *id, dispatch_job_state_t state);
 void dispatcher_replay_finish(dispatcher_t *dispatcher, const char *id, const char *outcome);
 void dispatcher_replay_drop(dispatcher_t *dispatcher, const char *id);
 sched_result_t dispatcher_replay_next(dispatcher_t *dispatcher, const char **id);
