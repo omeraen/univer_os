@@ -40,10 +40,9 @@ enum {
 struct exec_job {
     char *command;
     unsigned timeout_s;
-    pthread_mutex_t lock;       /* protects the fields below */
-    exec_state_t state;
+    pthread_mutex_t lock;       /* protects started and cancel_requested */
+    bool started;
     bool cancel_requested;
-    pid_t pid;
     int cancel_pipe[2];         /* self-pipe: [0] polled, [1] written by cancel */
 };
 
@@ -202,8 +201,6 @@ exec_job_t *exec_job_new(const char *command, unsigned timeout_s)
         return NULL;
     }
     job->timeout_s = timeout_s;
-    job->state = EXEC_STATE_NEW;
-    job->pid = -1;
     job->cancel_pipe[0] = job->cancel_pipe[1] = -1;
     if (pthread_mutex_init(&job->lock, NULL) != 0) {
         free(job->command);
@@ -241,22 +238,6 @@ void exec_job_cancel(exec_job_t *job)
         rc = write(job->cancel_pipe[1], "x", 1);
     } while (rc < 0 && errno == EINTR);
     errno = saved;
-}
-
-exec_state_t exec_job_state(exec_job_t *job)
-{
-    pthread_mutex_lock(&job->lock);
-    exec_state_t state = job->state;
-    pthread_mutex_unlock(&job->lock);
-    return state;
-}
-
-pid_t exec_job_pid(exec_job_t *job)
-{
-    pthread_mutex_lock(&job->lock);
-    pid_t pid = job->pid;
-    pthread_mutex_unlock(&job->lock);
-    return pid;
 }
 
 /* Turn a wait status into an outcome. If we sent the SIGKILL, report why. */
@@ -303,12 +284,12 @@ int exec_job_run(exec_job_t *job, exec_result_t *result)
     memset(result, 0, sizeof *result);
 
     pthread_mutex_lock(&job->lock);
-    if (job->state != EXEC_STATE_NEW) {
+    if (job->started) {
         pthread_mutex_unlock(&job->lock);
         errno = EBUSY;
         return -1;
     }
-    job->state = EXEC_STATE_RUNNING;
+    job->started = true;
     bool precancelled = job->cancel_requested;
     pthread_mutex_unlock(&job->lock);
 
@@ -344,9 +325,6 @@ int exec_job_run(exec_job_t *job, exec_result_t *result)
         reason = STOP_CANCEL;                  /* kill what we cannot supervise */
         goto reap;
     }
-    pthread_mutex_lock(&job->lock);
-    job->pid = pid;
-    pthread_mutex_unlock(&job->lock);
     pidfd = open_pidfd(pid);
 
     int64_t deadline = job->timeout_s ? start + (int64_t)job->timeout_s * 1000 : -1;
@@ -432,10 +410,6 @@ cleanup:
         close(pipefd[1]);
     if (pidfd >= 0)
         close(pidfd);
-    pthread_mutex_lock(&job->lock);
-    job->pid = -1;
-    job->state = EXEC_STATE_FINISHED;
-    pthread_mutex_unlock(&job->lock);
     if (err) {
         exec_result_free(result);
         errno = err;

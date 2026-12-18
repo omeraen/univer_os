@@ -1,23 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "protocol.h"
 
-#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 enum {
     EXIT_OK = 0,
     EXIT_FAIL = 1,
     EXIT_USAGE_OR_UNKNOWN = 2,
-    EXIT_CONNECT = 3,
-    CANCEL_WAIT_MAX_MS = 2000,
-    CANCEL_POLL_MS = 15
+    EXIT_CONNECT = 3
 };
 
 static void usage(FILE *stream, const char *program)
@@ -29,16 +24,6 @@ static void usage(FILE *stream, const char *program)
         "  %s <host> <port> cancel <job-id>\n"
         "  %s <host> <port> fetch  <job-id>\n",
         program, program, program, program);
-}
-
-static void sleep_ms(unsigned ms)
-{
-    struct timespec req = {
-        .tv_sec = ms / 1000,
-        .tv_nsec = (long)(ms % 1000) * 1000000L
-    };
-    while (nanosleep(&req, &req) < 0 && errno == EINTR) {
-    }
 }
 
 static int connect_or_report(const char *host, uint64_t port)
@@ -136,62 +121,10 @@ static int run_status(const char *host, uint64_t port, const char *job_id)
     }
 }
 
-static int wait_for_cancel_completion(const char *host, uint64_t port, const char *job_id)
-{
-    char status_frame[PROTOCOL_FRAME_MAX];
-    char cancel_frame[PROTOCOL_FRAME_MAX];
-    int status_len = protocol_encode_job_verb(status_frame, sizeof status_frame, "STATUS", job_id);
-    int cancel_len = protocol_encode_job_verb(cancel_frame, sizeof cancel_frame, "CANCEL", job_id);
-    if (status_len < 0 || cancel_len < 0) return EXIT_USAGE_OR_UNKNOWN;
-
-    for (unsigned elapsed = 0; elapsed < CANCEL_WAIT_MAX_MS; elapsed += CANCEL_POLL_MS) {
-        sleep_ms(CANCEL_POLL_MS);
-
-        char response[PROTOCOL_FRAME_MAX];
-        protocol_reply_t reply;
-        int rc = send_and_read_reply(host, port, status_frame, (size_t)status_len,
-                                     response, sizeof response, &reply, NULL);
-        if (rc != EXIT_OK) return rc;
-
-        if (reply.kind == PROTO_REPLY_STATUS_FINISHED) {
-            if (strcmp(reply.detail, "CANCELLED") == 0) {
-                printf("%s CANCELLED\n", job_id);
-                return EXIT_OK;
-            }
-            printf("%s ALREADY FINISHED\n", job_id);
-            return EXIT_FAIL;
-        }
-        if (reply.kind == PROTO_REPLY_ERR_NOT_FOUND) {
-            printf("%s UNKNOWN\n", job_id);
-            return EXIT_USAGE_OR_UNKNOWN;
-        }
-        if (reply.kind == PROTO_REPLY_STATUS_QUEUED) {
-            rc = send_and_read_reply(host, port, cancel_frame, (size_t)cancel_len,
-                                     response, sizeof response, &reply, NULL);
-            if (rc != EXIT_OK) return rc;
-            if (reply.kind == PROTO_REPLY_OK_CANCELLED) {
-                printf("%s CANCELLED\n", job_id);
-                return EXIT_OK;
-            }
-            if (reply.kind == PROTO_REPLY_ERR_FINISHED) {
-                printf("%s ALREADY FINISHED\n", job_id);
-                return EXIT_FAIL;
-            }
-            if (reply.kind == PROTO_REPLY_ERR_NOT_FOUND) {
-                printf("%s UNKNOWN\n", job_id);
-                return EXIT_USAGE_OR_UNKNOWN;
-            }
-        }
-    }
-
-    printf("%s CANCELLED\n", job_id);
-    return EXIT_OK;
-}
-
 static int run_cancel(const char *host, uint64_t port, const char *job_id)
 {
     char frame[PROTOCOL_FRAME_MAX];
-    int len = protocol_encode_job_verb(frame, sizeof frame, "CANCEL", job_id);
+    int len = protocol_encode_job_verb(frame, sizeof frame, "CANCEL WAIT", job_id);
     if (len < 0) {
         fprintf(stderr, "client: invalid job ID\n");
         return EXIT_USAGE_OR_UNKNOWN;
@@ -207,8 +140,6 @@ static int run_cancel(const char *host, uint64_t port, const char *job_id)
     case PROTO_REPLY_OK_CANCELLED:
         printf("%s CANCELLED\n", job_id);
         return EXIT_OK;
-    case PROTO_REPLY_OK_CANCEL_REQUESTED:
-        return wait_for_cancel_completion(host, port, job_id);
     case PROTO_REPLY_ERR_FINISHED:
         printf("%s ALREADY FINISHED\n", job_id);
         return EXIT_FAIL;

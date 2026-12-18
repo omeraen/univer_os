@@ -4,9 +4,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
-#include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -87,36 +85,6 @@ int protocol_send_all(int fd, const void *data, size_t length)
     return 0;
 }
 
-int protocol_send_line(int fd, const char *line)
-{
-    if (!line) { errno = EINVAL; return -1; }
-    size_t len = strlen(line);
-    if (len == 0) { errno = EINVAL; return -1; }
-
-    bool has_nl = (line[len - 1] == '\n');
-    size_t body_len = has_nl ? len - 1 : len;
-    if (memchr(line, '\n', body_len) || memchr(line, '\r', len)) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (protocol_send_all(fd, line, len) < 0) return -1;
-    return has_nl ? 0 : protocol_send_all(fd, "\n", 1);
-}
-
-int protocol_send_frame(int fd, const char *format, ...)
-{
-    if (!format) { errno = EINVAL; return -1; }
-    char *frame;
-    va_list args;
-    va_start(args, format);
-    int n = vasprintf(&frame, format, args);
-    va_end(args);
-    if (n < 0) return -1;
-    int rc = protocol_send_line(fd, frame);
-    free(frame);
-    return rc;
-}
-
 /* Reads byte-by-byte up to '\n' without over-reading, so any binary payload
  * immediately following the header line (e.g. OUTPUT <len>\n<bytes>) stays
  * aligned at the start of the next read on fd. */
@@ -152,20 +120,6 @@ int protocol_read_line(int fd, char *buffer, size_t capacity)
     buffer[used] = '\0';
     errno = EMSGSIZE;
     return -1;
-}
-
-int protocol_read_exact(int fd, void *buffer, size_t length)
-{
-    if (length == 0) return 0;
-    if (!buffer) { errno = EINVAL; return -1; }
-    char *p = buffer;
-    while (length) {
-        ssize_t n = read(fd, p, length);
-        if (n > 0) { p += n; length -= (size_t)n; }
-        else if (n == 0) { errno = ECONNRESET; return -1; }
-        else if (errno != EINTR) return -1;
-    }
-    return 0;
 }
 
 int protocol_copy_exact(int input_fd, int output_fd, uint64_t length)

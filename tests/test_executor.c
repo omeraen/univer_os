@@ -45,16 +45,6 @@ static int count_fds(void)
     return n;
 }
 
-static int count_children(void)
-{ /* children of this process, zombies included */
-    char cmd[128]; int n = 0; char line[64];
-    snprintf(cmd, sizeof cmd, "ps -o pid= --ppid %d | wc -l", (int)getpid());
-    FILE *p = popen(cmd, "r");
-    if (p && fgets(line, sizeof line, p)) n = atoi(line);
-    if (p) pclose(p);
-    return n - 0;
-}
-
 /* A killed orphan may linger as a zombie until PID 1 reaps it; that is not
  * "running", so look at the state letter in /proc/<pid>/stat. */
 static int pid_alive(pid_t pid)
@@ -166,7 +156,7 @@ int main(void)
         CHECK(exec_job_run(j, &r) == 0 && r.outcome == EXEC_CANCELLED && r.elapsed_ms < 1500,
               "outcome %d elapsed %ld", r.outcome, r.elapsed_ms);
         pthread_join(t, NULL);
-        CHECK(exec_job_state(j) == EXEC_STATE_FINISHED && exec_job_pid(j) == -1, "state");
+        CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "cancelled child not reaped");
         exec_result_free(&r); exec_job_free(j);
         j = exec_job_new("echo should-not-run", 5);
         exec_job_cancel(j);
@@ -184,19 +174,24 @@ int main(void)
         CHECK(exec_job_new(NULL, 1) == NULL, "NULL command");
     }
 
-    printf("500 repeated jobs: no fd / zombie / child leaks\n");
     {
+        const int runs = 500;
+        printf("%d repeated jobs: no fd / zombie / child leaks\n", runs);
         int fds_before = count_fds();
-        for (int i = 0; i < 500; ++i) {
-            char cmd[64];
-            snprintf(cmd, sizeof cmd, "echo %d; sleep 0 &", i);
-            exec_result_t rr = run(cmd, 5);
-            exec_result_free(&rr);
-            if (i % 5 == 0) { rr = run("sleep 5", 1); exec_result_free(&rr); if (i > 20) i += 50; }
+        for (int i = 1; i <= runs; ++i) {
+            if (i % 50 == 0) {
+                r = run("exec sleep 5", 1);
+                CHECK(r.outcome == EXEC_TIMED_OUT, "job %d did not time out", i);
+            } else {
+                r = run("echo ok; sleep 0 &", 5);
+                CHECK(r.outcome == EXEC_EXITED && r.exit_code == 0 && !strcmp(read_text(&r), "ok\n"),
+                      "job %d failed or lost output", i);
+            }
+            exec_result_free(&r);
         }
         int fds_after = count_fds();
         CHECK(fds_before == fds_after, "fds %d -> %d", fds_before, fds_after);
-        CHECK(count_children() <= 1 /* the ps pipeline itself */, "children left: %d", count_children());
+        CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "child left after repeated jobs");
     }
     printf(failures ? "FAILED (%d)\n" : "ALL PASSED\n", failures);
     return failures ? 1 : 0;

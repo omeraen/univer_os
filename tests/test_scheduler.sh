@@ -1,5 +1,4 @@
 #!/bin/sh
-# Ulugbek - independent, process-local scheduler checks.
 set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -19,6 +18,7 @@ if [ -n "$sanitizer" ]; then
 fi
 
 "$cc" $flags -I"$repo/include" \
-    "$repo/src/scheduler/scheduler.c" "$repo/tests/test_scheduler.c" \
+    "$repo/src/scheduler/scheduler.c" "$repo/src/scheduler/dispatch.c" \
+    "$repo/tests/test_scheduler.c" \
     -o "$build/test_scheduler"
 timeout 20 "$build/test_scheduler"

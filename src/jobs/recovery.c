@@ -28,13 +28,11 @@ static bool parse_number(const char *text, uint64_t max, uint64_t *out)
     return true;
 }
 
-static bool valid_id(const char *id)
+static bool parse_job_id(const char *id, uint64_t *serial)
 {
-    if (!id || !*id || strlen(id) >= SCHED_JOB_ID_BYTES) return false;
-    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
-        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_')) return false;
-    return true;
+    const size_t prefix = sizeof JOB_ID_PREFIX - 1;
+    return id && !strncmp(id, JOB_ID_PREFIX, prefix) && id[prefix] != '0' &&
+           parse_number(id + prefix, UINT64_MAX, serial);
 }
 
 static bool valid_outcome(const char *text)
@@ -143,12 +141,13 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
                 continue;
             }
         }
-        char *verb = field(&rest);
-        if (!verb || !rest) continue;
+        char *verb = field(&rest), *id = field(&rest);
+        uint64_t serial;
+        if (!parse_job_id(id, &serial)) continue;
         if (!strcmp(verb, "SUBMIT")) {
-            char *id = field(&rest), *timeout_text = field(&rest), *priority_text = field(&rest);
+            char *timeout_text = field(&rest), *priority_text = field(&rest);
             uint64_t timeout, priority;
-            if (!valid_id(id) || !parse_number(timeout_text, UINT_MAX, &timeout) || timeout == 0 ||
+            if (!parse_number(timeout_text, UINT_MAX, &timeout) || timeout == 0 ||
                 !parse_number(priority_text, SCHED_PRIORITY_MAX, &priority) || !rest || !*rest)
                 continue;
             sched_result_t r = dispatcher_replay_submit(dispatcher, id, (unsigned)timeout,
@@ -159,17 +158,11 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
                 result = -1;
                 break;
             }
-            /* Legacy IDs remain queryable but do not affect Team 1's counter. */
-            uint64_t serial;
-            const size_t prefix = sizeof JOB_ID_PREFIX - 1;
-            if (!strncmp(id, JOB_ID_PREFIX, prefix) &&
-                parse_number(id + prefix, UINT64_MAX, &serial) && serial > highest_id)
-                highest_id = serial;
+            if (serial > highest_id) highest_id = serial;
         } else if (!strcmp(verb, "FINISH")) {
-            char *id = field(&rest);
-            if (id && valid_outcome(rest)) dispatcher_replay_finish(dispatcher, id, rest);
-        } else if (!strcmp(verb, "DROP")) {
-            dispatcher_replay_drop(dispatcher, rest);
+            if (valid_outcome(rest)) dispatcher_replay_finish(dispatcher, id, rest);
+        } else if (!strcmp(verb, "DROP") && !rest) {
+            dispatcher_replay_drop(dispatcher, id);
         }
     }
     free(record);

@@ -42,9 +42,10 @@ typedef struct {
 scheduler_t *scheduler_create(const scheduler_config_t *config);
 void scheduler_destroy(scheduler_t *scheduler);
 
-/* Queue a bounded label and a priority from 0 through 9. */
-sched_result_t scheduler_enqueue(scheduler_t *scheduler, const char *job_id,
-                                 unsigned priority);
+/* The caller guarantees that the ID is absent from both the queued and
+ * active lists. The dispatcher checks this in its job table. */
+sched_result_t scheduler_enqueue_unique(scheduler_t *scheduler, const char *job_id,
+                                        unsigned priority);
 /* Only pending labels can be removed. SCHED_BUSY means already selected. */
 sched_result_t scheduler_cancel_queued(scheduler_t *scheduler,
                                        const char *job_id);

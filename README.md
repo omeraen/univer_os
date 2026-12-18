@@ -77,9 +77,12 @@ Run these commands on the server machine. Use the ID printed by `submit`.
 
 The client syntax is `./client <host> <port> <verb> ...`. For `submit`, the
 arguments are `"<command>" <timeout-seconds> [priority 0..9]` (`priority`
-defaults to `0`). Jobs wait in the queue until a worker has a free
-slot. A fresh journal starts at `T1-1`. The server continues after the highest
-recorded Team 1 ID when it restarts.
+defaults to `0`). The server assigns an ID to each `SUBMIT` request and
+returns `OK SUBMIT <id>` on success. Jobs wait in the queue until a worker
+has a free slot. A fresh journal starts at `T1-1`. On restart, the server
+accepts only journal IDs of the form `T1-<number>`, where the number is a
+positive 64-bit unsigned integer written in decimal without leading zeros.
+It skips other IDs and continues after the highest valid submission number.
 
 To cancel a queued or running job, use its ID.
 
@@ -87,6 +90,14 @@ To cancel a queued or running job, use its ID.
 ./client 127.0.0.1 5000 submit "sleep 30" 60
 ./client 127.0.0.1 5000 cancel T1-2
 ```
+
+The client sends one `CANCEL WAIT <id>` request. It prints `<id> CANCELLED`
+only after the server records that outcome. The server waits up to two
+seconds for a running job while continuing to serve other clients. If the
+wait expires, the client exits with code 1 and reports the timeout on stderr.
+The request can still take effect later. Use `status` to check the outcome.
+The original `CANCEL <id>` wire request still returns `OK CANCEL REQUESTED`
+immediately for a running job.
 
 `fetch` writes the raw stored output to standard output. Redirect it to a file
 when the result is binary or should be retained:
@@ -96,10 +107,13 @@ when the result is binary or should be retained:
 ```
 
 The worker reads stdout and stderr from a shared pipe into a temporary file
-in `/tmp`. It sends a 64-bit byte count followed by the file in chunks.
-This preserves embedded NUL bytes and the order in which the pipe delivered
-the data. Large results need space on the worker and the server. The server
-saves the output before recording and acknowledging the final status.
+in `/tmp`, preserving embedded NUL bytes and the order of the data. Large
+results need space on the worker and the server.
+
+Before `FINISH`, the worker sends `OUTPUT <id> <ticket> <length>` followed by
+the specified number of bytes. Even an empty result needs an `OUTPUT` header
+with a 64-bit length of zero. Until the server has saved the output for that
+attempt, it rejects `FINISH` with `ERR OUTPUT` and leaves the job running.
 
 ## Runtime data and configuration
 
@@ -120,16 +134,12 @@ FINISH record return to the queue in submission order. The server removes
 uncommitted output and abandoned temporary files from incomplete transfers.
 It writes each result to a temporary file, then renames it atomically.
 
-A graceful `SIGINT` or `SIGTERM` to a worker stops new assignments, kills each
-active process group with `SIGKILL`, sends its output and `FINISH` outcome
-`KILLED SIGNAL 9`, waits for server acknowledgements, then closes the TCP
-connection. Jobs held locally but not started are returned to the server queue.
-A server-side `cancel` request for a running job is forwarded to its owning
-worker; queued jobs can be cancelled directly.
-
-`QUEUE` remains a loopback-only protocol handoff intended for the dispatch test
-suite. Normal client submissions use `SUBMIT` and receive a server-generated
-job ID.
+On `SIGINT` or `SIGTERM`, a worker stops taking work, kills active process
+groups with `SIGKILL` and reaps the children. It tries to send their output and
+`FINISH` with `KILLED SIGNAL 9`. All transfers and acknowledgements share a
+1.25-second deadline from the signal, leaving time for cleanup within the
+two-second shutdown limit. The server requeues assignments without a committed
+result on disconnect, so an interrupted command may run again.
 
 ## Implementation areas
 

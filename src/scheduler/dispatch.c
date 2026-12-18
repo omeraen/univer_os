@@ -1,5 +1,4 @@
 #include "dispatch.h"
-#include "scheduler_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>

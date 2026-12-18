@@ -22,25 +22,25 @@
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { IO_CHUNK = 4096 };
+enum { IO_CHUNK = 4096, CANCEL_WAIT_MS = 2000 };
 
 struct peer {
     int fd;
-    bool local, eof, close_after_reply;
+    bool eof, close_after_reply;
     dispatch_worker_t *worker;
     char *input, *output;
     size_t input_capacity, used, sent, to_send;
     uint64_t payload_remaining, payload_ticket;
     int payload_fd;
-    char payload_id[64], payload_tmp[128];
-    bool payload_failed;
+    char payload_id[SCHED_JOB_ID_BYTES], payload_tmp[128];
     int fetch_fd;
     uint64_t fetch_remaining;
-    bool cancel_pending;
-    char cancel_id[64];
-    uint64_t cancel_ticket;
+    /* A waiting client keeps its original connection until the job settles. */
+    char cancel_id[SCHED_JOB_ID_BYTES];
+    int64_t cancel_deadline;
 };
 
 static struct peer *peers;
@@ -50,6 +50,13 @@ static volatile sig_atomic_t stopping, wake_fd = -1;
 static int output_dir_fd = -1, journal_fd = -1;
 static char journal_path[PATH_MAX] = "jobs.log";
 static uint64_t next_job_id = 1;
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void stop_signal(int signo)
 {
@@ -124,23 +131,21 @@ static bool valid_outcome(const char *text)
 
 static bool valid_id(const char *id)
 {
-    if (!id || !*id || strlen(id) >= 64) return false;
+    if (!id || !*id || strlen(id) >= SCHED_JOB_ID_BYTES) return false;
     for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
         if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
                (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' )) return false;
     return true;
 }
 
-
-static void close_payload(struct peer *p, bool unlink_tmp)
+static void close_payload(struct peer *p)
 {
     if (p->payload_fd >= 0) close(p->payload_fd);
     p->payload_fd = -1;
-    if (unlink_tmp && p->payload_tmp[0] && output_dir_fd >= 0)
+    if (p->payload_tmp[0] && output_dir_fd >= 0)
         (void)unlinkat(output_dir_fd, p->payload_tmp, 0);
     p->payload_tmp[0] = '\0';
     p->payload_remaining = 0;
-    p->payload_failed = false;
 }
 
 static void drop(struct peer *p)
@@ -150,7 +155,7 @@ static void drop(struct peer *p)
         printf("worker disconnected fd=%d\n", p->fd);
         dispatcher_disconnect(p->worker);
     }
-    close_payload(p, true);
+    close_payload(p);
     if (p->fetch_fd >= 0) close(p->fetch_fd);
     close(p->fd);
     free(p->input);
@@ -160,16 +165,25 @@ static void drop(struct peer *p)
 
 static void reply(struct peer *p, const char *format, ...)
 {
-    if (p->to_send) { drop(p); return; }
     char *message;
     va_list args;
     va_start(args, format);
     int size = vasprintf(&message, format, args);
     va_end(args);
     if (size < 0) { drop(p); return; }
-    p->output = message;
-    p->to_send = (size_t)size;
-    p->sent = 0;
+    /* Several clients may cancel different jobs on this worker in one poll
+     * cycle. Append complete frames even if a previous send was partial. */
+    if (p->to_send) {
+        char *out = (size_t)size <= SIZE_MAX - p->to_send
+            ? realloc(p->output, p->to_send + (size_t)size) : NULL;
+        if (!out) { free(message); drop(p); return; }
+        memcpy(out + p->to_send, message, (size_t)size);
+        free(message);
+        p->output = out;
+    } else {
+        p->output = message;
+    }
+    p->to_send += (size_t)size;
 }
 
 static void result_reply(struct peer *p, sched_result_t result, const char *success)
@@ -184,106 +198,81 @@ static void result_reply(struct peer *p, sched_result_t result, const char *succ
     }
 }
 
-static int store_empty_output(const char *id)
+/* Takes ownership of fd and the temporary file, including on failure. */
+static int commit_output(int fd, const char *tmp, const char *id)
 {
-    if (!valid_id(id) || output_dir_fd < 0) { errno = EINVAL; return -1; }
-    char tmp[128], final[80];
-    snprintf(tmp, sizeof tmp, ".%s-empty-%ld.tmp", id, (long)getpid());
+    char final[SCHED_JOB_ID_BYTES + sizeof ".out"];
     snprintf(final, sizeof final, "%s.out", id);
-    int fd = openat(output_dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == EEXIST) {
-        (void)unlinkat(output_dir_fd, tmp, 0);
-        fd = openat(output_dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    }
-    if (fd < 0) return -1;
     int rc = fsync(fd);
-    int saved = errno;
-    if (close(fd) < 0 && rc == 0) { rc = -1; saved = errno; }
-    if (rc == 0 && renameat(output_dir_fd, tmp, output_dir_fd, final) < 0) {
-        rc = -1;
-        saved = errno;
-    }
-    if (rc == 0 && fsync(output_dir_fd) < 0) {
-        rc = -1;
-        saved = errno;
-        (void)unlinkat(output_dir_fd, final, 0);
-        (void)fsync(output_dir_fd);
-    }
-    if (rc < 0) (void)unlinkat(output_dir_fd, tmp, 0);
-    errno = saved;
-    return rc;
-}
-
-static int finish_payload(struct peer *p, dispatch_worker_t *worker)
-{
-    if (p->payload_failed || p->payload_fd < 0) {
-        close_payload(p, true);
-        errno = EIO;
-        return -1;
-    }
-    if (fsync(p->payload_fd) < 0) { close_payload(p, true); return -1; }
-    if (close(p->payload_fd) < 0) { p->payload_fd = -1; close_payload(p, true); return -1; }
-    p->payload_fd = -1;
-    char final[80];
-    snprintf(final, sizeof final, "%s.out", p->payload_id);
-    if (renameat(output_dir_fd, p->payload_tmp, output_dir_fd, final) < 0) {
-        close_payload(p, true);
+    if (close(fd) < 0) rc = -1;
+    if (rc < 0 || renameat(output_dir_fd, tmp, output_dir_fd, final) < 0) {
+        (void)unlinkat(output_dir_fd, tmp, 0);
         return -1;
     }
     if (fsync(output_dir_fd) < 0) {
-        int saved = errno;
         (void)unlinkat(output_dir_fd, final, 0);
         (void)fsync(output_dir_fd);
-        close_payload(p, true);
-        errno = saved;
         return -1;
     }
-    p->payload_tmp[0] = '\0';
-    if (dispatcher_mark_output_saved(worker, p->payload_id, p->payload_ticket) != SCHED_OK) {
-        close_payload(p, true);
-        errno = ESTALE;
-        return -1;
-    }
-    p->payload_remaining = 0;
     return 0;
 }
 
-static bool begin_payload(struct peer *p, char *rest)
+static int store_empty_output(const char *id)
+{
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, ".%s-empty-%ld.tmp", id, (long)getpid());
+    const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+    int fd = openat(output_dir_fd, tmp, flags, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        (void)unlinkat(output_dir_fd, tmp, 0);
+        fd = openat(output_dir_fd, tmp, flags, 0600);
+    }
+    if (fd < 0) return -1;
+    return commit_output(fd, tmp, id);
+}
+
+static void fail_payload(struct peer *p)
+{
+    close_payload(p);
+    p->close_after_reply = true;
+    reply(p, "ERR OUTPUT\n");
+}
+
+static void finish_payload(struct peer *p)
+{
+    int rc = commit_output(p->payload_fd, p->payload_tmp, p->payload_id);
+    p->payload_fd = -1;
+    p->payload_tmp[0] = '\0';
+    if (rc < 0 || dispatcher_mark_output_saved(p->worker, p->payload_id, p->payload_ticket) != SCHED_OK) {
+        fail_payload(p);
+        return;
+    }
+    reply(p, "OK OUTPUT\n");
+}
+
+static void begin_payload(struct peer *p, char *rest)
 {
     char *id = word(&rest), *ticket_text = word(&rest), *length_text = word(&rest);
     uint64_t ticket, length;
-    if (!p->worker || !valid_id(id) || !number(ticket_text, UINT64_MAX, &ticket) || !ticket ||
+    if (!valid_id(id) || !number(ticket_text, UINT64_MAX, &ticket) || !ticket ||
         !number(length_text, UINT64_MAX, &length) || rest != NULL ||
         !dispatcher_owns(p->worker, id, ticket)) {
-        p->close_after_reply = true;
-        reply(p, "ERR OUTPUT\n");
-        return false;
+        fail_payload(p);
+        return;
     }
     char tmp[128];
     snprintf(tmp, sizeof tmp, ".%s-%" PRIu64 ".tmp", id, ticket);
     int fd = openat(output_dir_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        p->close_after_reply = true;
-        reply(p, "ERR OUTPUT\n");
-        return false;
-    }
+    if (fd < 0) { fail_payload(p); return; }
     p->payload_fd = fd;
     p->payload_remaining = length;
     p->payload_ticket = ticket;
-    p->payload_failed = false;
     strcpy(p->payload_id, id);
     strcpy(p->payload_tmp, tmp);
-    if (length == 0) {
-        if (finish_payload(p, p->worker) < 0) {
-            p->close_after_reply = true;
-            reply(p, "ERR OUTPUT\n");
-        } else reply(p, "OK OUTPUT\n");
-    }
-    return true;
+    if (length == 0) finish_payload(p);
 }
 
-static void handle_finish(dispatcher_t *d, dispatch_worker_t *w,
-                          struct peer *p, char *rest)
+static void handle_finish(dispatcher_t *d, struct peer *p, char *rest)
 {
     char *id = word(&rest), *ticket_text = word(&rest);
     uint64_t ticket;
@@ -291,25 +280,18 @@ static void handle_finish(dispatcher_t *d, dispatch_worker_t *w,
         reply(p, "ERR INVALID\n");
         return;
     }
-    /* A worker that sends no OUTPUT is a legacy/zero-output peer. Commit an
-     * empty file when none exists, before making the attempt terminal. */
     dispatch_job_info_t info;
-    if (!dispatcher_owns(w, id, ticket) || dispatcher_get(d, id, &info) != SCHED_OK) {
+    if (!dispatcher_owns(p->worker, id, ticket) || dispatcher_get(d, id, &info) != SCHED_OK) {
         reply(p, "ERR STALE\n");
+        return;
+    }
+    /* A file from an earlier attempt does not count for this ticket. */
+    if (!info.output_saved) {
+        reply(p, "ERR OUTPUT\n");
         return;
     }
     char output_name[80];
     snprintf(output_name, sizeof output_name, "%s.out", id);
-    if (!info.output_saved) {
-        /* Legacy peers may report FINISH without an OUTPUT frame. In that
-         * case replace any data from a previous, requeued attempt with an
-         * explicit empty result rather than accidentally reusing stale bytes. */
-        if (store_empty_output(id) < 0) { reply(p, "ERR OUTPUT\n"); return; }
-        if (dispatcher_mark_output_saved(w, id, ticket) != SCHED_OK) {
-            reply(p, "ERR STALE\n");
-            return;
-        }
-    }
     int saved_fd = openat(output_dir_fd, output_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat saved_stat;
     if (saved_fd < 0 || fstat(saved_fd, &saved_stat) < 0 || !S_ISREG(saved_stat.st_mode)) {
@@ -323,10 +305,73 @@ static void handle_finish(dispatcher_t *d, dispatch_worker_t *w,
         reply(p, "ERR JOURNAL\n");
         return;
     }
-    sched_result_t result = dispatcher_finish(w, id, ticket, rest);
+    sched_result_t result = dispatcher_finish(p->worker, id, ticket, rest);
     if (result == SCHED_OK)
         printf("job finished id=%s worker=%d %s\n", id, p->fd, rest);
     result_reply(p, result, "FINISH");
+}
+
+static void cancel_queued(dispatcher_t *d, struct peer *p, const char *id)
+{
+    if (store_empty_output(id) < 0) { reply(p, "ERR OUTPUT\n"); return; }
+    if (jobs_journal_finish(journal_fd, id, "CANCELLED") < 0) {
+        reply(p, "ERR JOURNAL\n");
+        return;
+    }
+    dispatch_job_info_t info;
+    sched_result_t result = dispatcher_cancel(d, id, &info);
+    if (result == SCHED_OK) printf("job cancelled id=%s (queued)\n", id);
+    result_reply(p, result, "CANCELLED");
+}
+
+static void handle_cancel(dispatcher_t *d, struct peer *p, const char *id, bool wait)
+{
+    if (!valid_id(id)) { reply(p, "ERR INVALID\n"); return; }
+    dispatch_job_info_t info;
+    if (dispatcher_get(d, id, &info) != SCHED_OK) { reply(p, "ERR NOT FOUND\n"); return; }
+    if (info.state == DISPATCH_FINISHED) { reply(p, "ERR FINISHED\n"); return; }
+    if (info.state == DISPATCH_QUEUED) { cancel_queued(d, p, id); return; }
+
+    /* A repeated request can wait for the same attempt without sending a
+     * second signal to the worker. */
+    if (!info.cancel_requested) {
+        size_t i = 0;
+        while (i < peer_count && peers[i].worker != info.owner) ++i;
+        if (i == peer_count) { reply(p, "ERR WORKER LOST\n"); return; }
+        if (dispatcher_cancel(d, id, &info) != SCHED_OK) { reply(p, "ERR INTERNAL\n"); return; }
+        reply(&peers[i], "CANCEL %s %" PRIu64 "\n", id, info.ticket);
+        if (peers[i].fd < 0) { reply(p, "ERR WORKER LOST\n"); return; }
+    }
+    if (!wait) { reply(p, "OK CANCEL REQUESTED\n"); return; }
+    strcpy(p->cancel_id, id);
+    p->cancel_deadline = now_ms() + CANCEL_WAIT_MS;
+}
+
+/* Check after processing worker messages and before assigning requeued jobs.
+ * Only a committed CANCELLED outcome confirms a running cancellation. */
+static int64_t settle_cancellations(dispatcher_t *d)
+{
+    int64_t earliest = 0;
+    for (size_t i = 0; i < peer_count; ++i) {
+        struct peer *p = &peers[i];
+        if (!p->cancel_deadline) continue;
+        dispatch_job_info_t info;
+        if (dispatcher_get(d, p->cancel_id, &info) != SCHED_OK) {
+            reply(p, "ERR NOT FOUND\n");
+        } else if (info.state == DISPATCH_FINISHED) {
+            if (!strcmp(info.outcome, "CANCELLED")) reply(p, "OK CANCELLED\n");
+            else reply(p, "ERR FINISHED\n");
+        } else if (now_ms() >= p->cancel_deadline) {
+            reply(p, "ERR CANCEL TIMEOUT\n");
+        } else if (info.state == DISPATCH_QUEUED) {
+            cancel_queued(d, p, p->cancel_id);
+        } else {
+            if (!earliest || p->cancel_deadline < earliest) earliest = p->cancel_deadline;
+            continue;
+        }
+        p->cancel_deadline = 0;
+    }
+    return earliest;
 }
 
 static void handle_line(dispatcher_t *d, struct peer *p, char *line)
@@ -338,9 +383,9 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
 
     if (p->worker) {
         if (!strcmp(verb, "OUTPUT")) {
-            (void)begin_payload(p, rest);
+            begin_payload(p, rest);
         } else if (!strcmp(verb, "FINISH")) {
-            handle_finish(d, p->worker, p, rest);
+            handle_finish(d, p, rest);
         } else if (!strcmp(verb, "REQUEUE")) {
             char *id = word(&rest), *ticket_text = word(&rest);
             uint64_t ticket;
@@ -369,29 +414,17 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
     }
 
     p->close_after_reply = true;
-    if (!strcmp(verb, "QUEUE") || !strcmp(verb, "SUBMIT")) {
-        bool submit = !strcmp(verb, "SUBMIT");
-        if (!submit && !p->local) { reply(p, "ERR LOCAL_HANDOFF\n"); return; }
-        char id_buf[64];
-        char *id = submit ? id_buf : word(&rest);
+    if (!strcmp(verb, "SUBMIT")) {
         char *timeout = word(&rest), *priority = word(&rest);
         uint64_t seconds;
-        if ((!submit && !valid_id(id)) || !number(timeout, UINT_MAX, &seconds) || !seconds ||
+        if (!number(timeout, UINT_MAX, &seconds) || !seconds ||
             !number(priority, SCHED_PRIORITY_MAX, &value) || !rest || !*rest) {
             reply(p, "ERR INVALID\n");
             return;
         }
-        dispatch_job_info_t existing;
-        if (submit) {
-            /* Local QUEUE tests can reserve an ID outside the normal sequence. */
-            do {
-                if (next_job_id == 0) { reply(p, "ERR ID_EXHAUSTED\n"); return; }
-                snprintf(id_buf, sizeof id_buf, JOB_ID_PREFIX "%" PRIu64, next_job_id++);
-            } while (dispatcher_get(d, id, &existing) == SCHED_OK);
-        } else if (dispatcher_get(d, id, &existing) == SCHED_OK) {
-            reply(p, "ERR DUPLICATE\n");
-            return;
-        }
+        if (next_job_id == 0) { reply(p, "ERR ID_EXHAUSTED\n"); return; }
+        char id[SCHED_JOB_ID_BYTES];
+        snprintf(id, sizeof id, JOB_ID_PREFIX "%" PRIu64, next_job_id++);
         if (jobs_journal_submit(journal_fd, id, (unsigned)seconds, (unsigned)value, rest) < 0) {
             reply(p, "ERR JOURNAL\n");
             return;
@@ -400,12 +433,11 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
                                                    (unsigned)value, rest);
         if (result != SCHED_OK) {
             (void)jobs_journal_drop(journal_fd, id);
-            result_reply(p, result, submit ? "SUBMIT" : "QUEUE");
+            result_reply(p, result, "SUBMIT");
             return;
         }
         printf("job queued id=%s\n", id);
-        if (submit) reply(p, "OK SUBMIT %s\n", id);
-        else reply(p, "OK QUEUE\n");
+        reply(p, "OK SUBMIT %s\n", id);
         return;
     }
 
@@ -421,39 +453,8 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
     }
 
     if (!strcmp(verb, "CANCEL")) {
-        if (!valid_id(rest)) { reply(p, "ERR INVALID\n"); return; }
-        dispatch_job_info_t before;
-        if (dispatcher_get(d, rest, &before) != SCHED_OK) { reply(p, "ERR NOT FOUND\n"); return; }
-        if (before.state == DISPATCH_QUEUED) {
-            if (store_empty_output(rest) < 0) { reply(p, "ERR OUTPUT\n"); return; }
-            if (jobs_journal_finish(journal_fd, rest, "CANCELLED") < 0) { reply(p, "ERR JOURNAL\n"); return; }
-        }
-        dispatch_job_info_t info;
-        sched_result_t r = dispatcher_cancel(d, rest, &info);
-        if (r == SCHED_NOT_FOUND) { reply(p, "ERR NOT FOUND\n"); return; }
-        if (r == SCHED_OK && info.state == DISPATCH_FINISHED) {
-            printf("job cancelled id=%s (queued)\n", rest);
-            reply(p, "OK CANCELLED\n");
-            return;
-        }
-        if (info.state == DISPATCH_RUNNING && info.owner) {
-            for (size_t i = 0; i < peer_count; ++i) {
-                if (peers[i].fd >= 0 && peers[i].worker == info.owner) {
-                    peers[i].cancel_pending = true;
-                    snprintf(peers[i].cancel_id, sizeof peers[i].cancel_id, "%s", rest);
-                    peers[i].cancel_ticket = info.ticket;
-                    reply(p, "OK CANCEL REQUESTED\n");
-                    return;
-                }
-            }
-            reply(p, "ERR WORKER LOST\n");
-            return;
-        }
-        if (r == SCHED_BUSY && info.state == DISPATCH_RUNNING && info.cancel_requested) {
-            reply(p, "OK CANCEL REQUESTED\n");
-            return;
-        }
-        reply(p, "ERR FINISHED\n");
+        bool wait = rest && !strncmp(rest, "WAIT ", 5);
+        handle_cancel(d, p, wait ? rest + 5 : rest, wait);
         return;
     }
 
@@ -481,7 +482,7 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
 
 static void process_buffer(dispatcher_t *d, struct peer *p)
 {
-    if (p->to_send || p->fetch_fd >= 0) return;
+    if (p->to_send || p->fetch_fd >= 0 || p->cancel_deadline) return;
     if (p->close_after_reply) { drop(p); return; }
     if (p->eof && p->payload_remaining) { drop(p); return; }
     while (p->used) {
@@ -493,22 +494,13 @@ static void process_buffer(dispatcher_t *d, struct peer *p)
                 ssize_t n = write(p->payload_fd, p->input + written, take - written);
                 if (n > 0) written += (size_t)n;
                 else if (n < 0 && errno == EINTR) continue;
-                else { p->payload_failed = true; break; }
+                else { fail_payload(p); return; }
             }
             p->used -= take;
             memmove(p->input, p->input + take, p->used);
             p->payload_remaining -= take;
-            if (p->payload_failed) {
-                close_payload(p, true);
-                p->close_after_reply = true;
-                reply(p, "ERR OUTPUT\n");
-                return;
-            }
             if (p->payload_remaining == 0) {
-                if (finish_payload(p, p->worker) < 0) {
-                    p->close_after_reply = true;
-                    reply(p, "ERR OUTPUT\n");
-                } else reply(p, "OK OUTPUT\n");
+                finish_payload(p);
                 return;
             }
             continue;
@@ -522,11 +514,11 @@ static void process_buffer(dispatcher_t *d, struct peer *p)
         if (p->fd < 0) return;
         p->used -= consumed;
         memmove(p->input, p->input + consumed, p->used);
-        if (p->to_send) return;
+        if (p->to_send || p->cancel_deadline) return;
     }
     /* Only submissions can carry an arbitrarily long command. */
     bool bad_header = p->used >= IO_CHUNK &&
-        (p->worker || (memcmp(p->input, "SUBMIT ", 7) && memcmp(p->input, "QUEUE ", 6)));
+        (p->worker || memcmp(p->input, "SUBMIT ", 7));
     if (bad_header || (p->eof && p->used)) {
         p->close_after_reply = true;
         reply(p, "ERR FRAME\n");
@@ -597,18 +589,9 @@ static void flush_bytes(struct peer *p)
     }
 }
 
-static void send_pending_cancel(struct peer *p)
-{
-    if (!p->worker || !p->cancel_pending || p->to_send) return;
-    p->cancel_pending = false;
-    reply(p, "CANCEL %s %" PRIu64 "\n", p->cancel_id, p->cancel_ticket);
-}
-
 static void accept_peer(int listener)
 {
-    struct sockaddr_in address;
-    socklen_t size = sizeof address;
-    int fd = accept(listener, (struct sockaddr *)&address, &size);
+    int fd = accept(listener, NULL, NULL);
     if (fd < 0) return;
     if (!nonblocking(fd)) { close(fd); return; }
 
@@ -624,10 +607,7 @@ static void accept_peer(int listener)
         peers = more_peers;
         ++peer_count;
     }
-    peers[i] = (struct peer){
-        .fd = fd, .payload_fd = -1, .fetch_fd = -1,
-        .local = (ntohl(address.sin_addr.s_addr) >> 24) == 127
-    };
+    peers[i] = (struct peer){ .fd = fd, .payload_fd = -1, .fetch_fd = -1 };
     printf("client connected fd=%d\n", fd);
 }
 
@@ -638,7 +618,8 @@ static int serve(dispatcher_t *d, int listener, int wake_read)
     size_t start = 0;
     while (!stopping) {
         for (size_t i = 0; i < peer_count; ++i)
-            if (peers[i].fd >= 0) { process_buffer(d, &peers[i]); send_pending_cancel(&peers[i]); }
+            if (peers[i].fd >= 0) process_buffer(d, &peers[i]);
+        int64_t deadline = settle_cancellations(d);
         size_t first = start;
         for (size_t n = 0; n < peer_count; ++n) {
             size_t i = (first + n) % peer_count;
@@ -652,9 +633,14 @@ static int serve(dispatcher_t *d, int listener, int wake_read)
             if (!p->eof && !p->close_after_reply && (!p->to_send || p->used < p->input_capacity))
                 events |= POLLIN;
             if (p->to_send || p->fetch_fd >= 0) events |= POLLOUT;
-            fds[2 + i] = (struct pollfd){ .fd = p->fd, .events = events };
+            fds[2 + i] = (struct pollfd){ .fd = p->cancel_deadline ? -1 : p->fd, .events = events };
         }
-        if (poll(fds, 2 + peer_count, -1) < 0) {
+        int timeout = -1;
+        if (deadline) {
+            int64_t left = deadline - now_ms();
+            timeout = left > 0 ? (int)left : 0;
+        }
+        if (poll(fds, 2 + peer_count, timeout) < 0) {
             if (errno == EINTR) continue;
             perror("poll"); return 1;
         }

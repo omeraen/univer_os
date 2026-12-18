@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Integrated Worker/Server/Client checks for the team protocol."""
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SERVER, WORKER = sys.argv[1], sys.argv[2]
@@ -29,11 +30,11 @@ class Proc:
                 self.lines.append(line.rstrip("\n"))
                 self.cv.notify_all()
 
-    def wait_line(self, pattern, timeout=10, start=0):
+    def wait_line(self, pattern, timeout=10):
         end = time.monotonic() + timeout
         with self.cv:
             while True:
-                for line in self.lines[start:]:
+                for line in self.lines:
                     if re.search(pattern, line):
                         return line
                 left = end - time.monotonic()
@@ -57,9 +58,9 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def client(env, *args, raw=False):
+def client(env, *args, raw=False, timeout=35):
     result = subprocess.run([CLIENT, *map(str, args)], cwd=ROOT, env=env,
-                            capture_output=True, timeout=35)
+                            capture_output=True, timeout=timeout)
     if raw:
         return result
     return result.returncode, result.stdout.decode(errors="replace").strip(), result.stderr.decode(errors="replace")
@@ -111,6 +112,12 @@ def status(env, port, job_id):
     return output
 
 
+def fetch(env, port, job_id):
+    result = client(env, "127.0.0.1", port, "fetch", job_id, raw=True)
+    assert result.returncode == 0, (job_id, result.returncode, result.stderr)
+    return result.stdout
+
+
 def wait_finished(env, port, job_id, timeout=20):
     end = time.monotonic() + timeout
     latest = ""
@@ -132,6 +139,75 @@ def read_line(sock):
     return bytes(buf[:-1]).decode()
 
 
+@contextmanager
+def paused(proc):
+    proc.p.send_signal(signal.SIGSTOP)
+    try:
+        assert os.WIFSTOPPED(os.waitpid(proc.p.pid, os.WUNTRACED)[1])
+        yield
+    finally:
+        proc.p.send_signal(signal.SIGCONT)
+
+
+@contextmanager
+def worker_pair():
+    with tempfile.TemporaryDirectory(prefix="worker-stall-") as data:
+        env = make_env(data)
+        server, port = start_server(env)
+        worker = None
+        try:
+            worker, _ = start_worker(env, port)
+            yield env, server, port, worker
+        finally:
+            server.stop()
+            if worker:
+                worker.stop()
+
+
+def check_cancel_timeout():
+    with worker_pair() as (env, server, port, worker):
+        print("== CANCEL while the worker is paused")
+        job = submit(env, port, "exec sleep 30", timeout=40)
+        assert worker.wait_line(rf"start id={job} ")
+        assert server.wait_line(rf"job assigned id={job} ")
+        with paused(worker):
+            before = server.text().count("client connected")
+            rc, out, err = client(env, "127.0.0.1", port, "cancel", job, timeout=4)
+            check(rc == 1 and not out and "TIMEOUT" in err,
+                  "no success is reported without a confirmed cancellation")
+            check(server.text().count("client connected") == before + 1,
+                  "cancel uses exactly one connection")
+            check(status(env, port, job) == f"{job} RUNNING", "unconfirmed job is still RUNNING")
+        check(wait_finished(env, port, job, 3) == f"{job} CANCELLED",
+              "the original request still reaches the resumed worker")
+
+
+def check_shutdown_timeout(output_bytes):
+    with worker_pair() as (env, server, port, worker):
+        print(f"== SIGTERM while the server is paused ({output_bytes} output bytes)")
+        pidfile = Path(env["UNIVER_OS_JOURNAL"]).with_name("child.pid")
+        command = f"echo $$ > {shlex.quote(str(pidfile))} && exec sleep 30"
+        if output_bytes:
+            command = f"head -c {output_bytes} /dev/zero && " + command
+        job = submit(env, port, command, timeout=40)
+        deadline = time.monotonic() + 5
+        while not pidfile.exists() or not pidfile.stat().st_size:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{job} did not start")
+            time.sleep(0.01)
+        child = Path("/proc") / pidfile.read_text().strip()
+        assert child.exists()
+        with paused(server):
+            start = time.monotonic()
+            rc = worker.stop(timeout=2)
+            elapsed = time.monotonic() - start
+            check(rc == 0 and elapsed < 2 and not child.exists(),
+                  f"worker reaps the child and exits without server replies ({elapsed:.3f}s)")
+        if not output_bytes:
+            check(wait_finished(env, port, job, 3) == f"{job} KILLED SIGNAL 9",
+                  "the worker sent FINISH before giving up on acknowledgements")
+
+
 def check_default_worker():
     print("== Default command execution and Team 1 IDs")
     with tempfile.TemporaryDirectory(prefix="worker-default-") as data:
@@ -146,11 +222,11 @@ def check_default_worker():
             check((a, b) == ("T1-1", "T1-2"), "new journal starts with consecutive Team 1 IDs")
             check(wait_finished(env, port, a, 4) == f"{a} DONE 3", "shell exit code is preserved")
             check(wait_finished(env, port, b, 4) == f"{b} DONE 2" and
-                  "No such file" in client(env, "127.0.0.1", port, "fetch", b)[1],
+                  b"No such file" in fetch(env, port, b),
                   "failed command captures stderr")
             pipeline = submit(env, port, "printf '%s' 'a b' | tr a-z A-Z", 10)
             check(wait_finished(env, port, pipeline, 4) == f"{pipeline} DONE 0" and
-                  client(env, "127.0.0.1", port, "fetch", pipeline, raw=True).stdout == b"A B",
+                  fetch(env, port, pipeline) == b"A B",
                   "commands preserve quotes, spaces and pipelines")
             long_job = submit(env, port, "sleep 100", 2)
             check(wait_finished(env, port, long_job, 4) == f"{long_job} KILLED TIMEOUT",
@@ -188,8 +264,7 @@ def check_crash_recovery():
             for job in (a, b, c):
                 check(wait_finished(env, port, job, 12) == f"{job} DONE 0", f"{job} completed")
             for job, expected in ((a, b"a\n"), (c, b"c\n")):
-                response = client(env, "127.0.0.1", port, "fetch", job, raw=True)
-                check(response.returncode == 0 and response.stdout == expected, f"{job} output restored")
+                check(fetch(env, port, job) == expected, f"{job} output restored")
             d = submit(env, port, "echo d", 10)
             check((a, b, c, d) == ("T1-1", "T1-2", "T1-3", "T1-4"),
                   "next ID continues the sequence after SIGKILL")
@@ -203,6 +278,9 @@ def check_crash_recovery():
 def main():
     check_default_worker()
     check_crash_recovery()
+    check_cancel_timeout()
+    check_shutdown_timeout(0)
+    check_shutdown_timeout(16 * 1024 * 1024)
     with tempfile.TemporaryDirectory(prefix="worker-tests-") as data:
         env = make_env(data)
 
@@ -254,43 +332,45 @@ def main():
         check(rc == 0 and output == f"{queued} CANCELLED", "queued job can be cancelled")
         check(status(env, port, queued) == f"{queued} CANCELLED", "queued cancellation is terminal")
 
-        print("== Worker registration and output/FETCH end-to-end")
+        print("== Worker registration, parallel slots and priority queue")
         idle, _ = start_worker(env, port)
         check(idle.stop() == 0, "idle worker shuts down cleanly")
 
+        release = Path(data) / "release"
+        hold = f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done"
+        high = submit(env, port, hold, priority=9)
+        hello = submit(env, port, "echo Hello")
+        mid = submit(env, port, hold, priority=3)
         worker, worker_line = start_worker(env, port, 2)
         check("K=2" in worker_line, "./worker host port 2 registers K=2")
+        try:
+            for job, priority in ((high, 9), (mid, 3)):
+                line = worker.wait_line(rf"worker: start id={job} ", timeout=5)
+                check(line and f" priority={priority} " in line,
+                      f"K=2 starts {job} with priority {priority}")
+            check(status(env, port, hello) == f"{hello} QUEUED",
+                  "priority 0 stays queued while both higher-priority jobs run")
+        finally:
+            release.touch()
+        for job in (high, mid):
+            check(wait_finished(env, port, job) == f"{job} DONE 0", f"{job} completes after release")
 
-        hello = submit(env, port, "echo Hello")
+        print("== Output/FETCH end-to-end")
         check(wait_finished(env, port, hello) == f"{hello} DONE 0", "echo Hello reaches DONE 0")
-        fetched = client(env, "127.0.0.1", port, "fetch", hello, raw=True)
-        check(fetched.returncode == 0 and fetched.stdout == b"Hello\n", "fetch returns byte-exact stdout")
+        check(fetch(env, port, hello) == b"Hello\n", "fetch returns byte-exact stdout")
 
-        both = submit(env, port, "printf 'out\\n'; printf 'err\\n' >&2", priority=3)
+        both = submit(env, port, "printf 'out\\n'; printf 'err\\n' >&2")
         check(wait_finished(env, port, both) == f"{both} DONE 0", "stdout and stderr task completed")
-        fetched = client(env, "127.0.0.1", port, "fetch", both, raw=True)
-        check(fetched.stdout == b"out\nerr\n", "fetch preserves stdout and stderr bytes in write order")
+        check(fetch(env, port, both) == b"out\nerr\n", "fetch preserves stdout and stderr bytes in write order")
 
         binary = submit(env, port, "printf 'A\\000B'")
-        wait_finished(env, port, binary)
-        fetched = client(env, "127.0.0.1", port, "fetch", binary, raw=True)
-        check(fetched.stdout == b"A\x00B", "binary NUL bytes survive OUTPUT and FETCH")
+        check(wait_finished(env, port, binary) == f"{binary} DONE 0" and
+              fetch(env, port, binary) == b"A\x00B", "binary NUL bytes survive OUTPUT and FETCH")
 
         big = submit(env, port, "head -c 3000000 /dev/zero | tr '\\0' x", timeout=30)
         check(wait_finished(env, port, big, timeout=30) == f"{big} DONE 0", "multi-megabyte result finishes")
-        fetched = client(env, "127.0.0.1", port, "fetch", big, raw=True)
-        check(fetched.returncode == 0 and len(fetched.stdout) == 3_000_000 and set(fetched.stdout) == {ord('x')},
+        check(fetch(env, port, big) == b"x" * 3_000_000,
               "3 MB result crosses multiple TCP reads and is fetched intact")
-
-        print("== Parallel slots and Priority queue integration")
-        parallel_ids = [submit(env, port, "sleep 2", timeout=10) for _ in range(3)]
-        check(status(env, port, parallel_ids[2]) == f"{parallel_ids[2]} QUEUED",
-              "third task waits while both slots are occupied")
-        started = time.monotonic()
-        results = [wait_finished(env, port, jid, timeout=12) for jid in parallel_ids]
-        elapsed = time.monotonic() - started
-        check(all(x.endswith(" DONE 0") for x in results), "all three tasks complete with K=2")
-        check(elapsed < 5.5, f"K=2 executes three sleep tasks in parallel ({elapsed:.2f}s)")
 
         print("== CANCEL of a running process")
         cancel_id = submit(env, port, "sleep 30", timeout=40)
@@ -305,7 +385,6 @@ def main():
         print("== Worker disconnect during cancellation")
         check(worker.stop() == 0, "real Worker is stopped before the disconnect scenario")
         disconnect_peer = socket.create_connection(("127.0.0.1", port), timeout=5)
-        disconnect_peer.settimeout(5)
         disconnect_peer.sendall(b"WORKER 1\n")
         check(read_line(disconnect_peer) == "OK WORKER", "mock cancellation peer registered")
         disconnect_cancel_id = submit(env, port, "sleep 30", timeout=40)
@@ -338,11 +417,10 @@ def main():
         shutdown_id = submit(env, port, "sleep 30", timeout=40)
         check(worker.wait_line(rf"start id={re.escape(shutdown_id)}", timeout=5) is not None,
               "shutdown test task is executing")
-        worker_rc = worker.stop(signal.SIGTERM, timeout=10)
+        worker_rc = worker.stop(signal.SIGTERM, timeout=2)
         check(worker_rc == 0, "Worker exits cleanly after sending final results")
         final_status = wait_finished(env, port, shutdown_id)
         check(final_status == f"{shutdown_id} KILLED SIGNAL 9", "Server commits KILLED SIGNAL 9")
-        check("worker: finish sent" in worker.text(), "FINISH was sent before Worker disconnected")
 
         spare, _ = start_worker(env, port, 1)
         time.sleep(0.4)
@@ -353,66 +431,60 @@ def main():
         spare.stop()
 
         print("== Journal recovery and persistent FETCH")
-        worker.stop()
         server.stop()
-        server2, port2 = start_server(env)
-        check(status(env, port2, hello) == f"{hello} DONE 0", "completed status survives Server restart")
-        fetched = client(env, "127.0.0.1", port2, "fetch", hello, raw=True)
-        check(fetched.returncode == 0 and fetched.stdout == b"Hello\n", "saved output survives Server restart")
-        server2.stop()
+        server, port = start_server(env)
+        check(status(env, port, hello) == f"{hello} DONE 0", "completed status survives Server restart")
+        check(fetch(env, port, hello) == b"Hello\n", "saved output survives Server restart")
 
-        server3, port3 = start_server(env)
-        interrupted_worker, _ = start_worker(env, port3, 2)
-        interrupted = submit(env, port3, "sleep 30", timeout=40)
+        interrupted_worker, _ = start_worker(env, port, 2)
+        interrupted = submit(env, port, "sleep 30", timeout=40)
         check(interrupted_worker.wait_line(rf"start id={re.escape(interrupted)}", timeout=5) is not None,
               "job is running when Server is shut down")
-        server3.stop()
+        server.stop()
         interrupted_worker.p.wait(timeout=8)
         check(interrupted_worker.p.returncode != 0,
               "Worker detects Server shutdown and stops without sending FINISH")
 
         orphan_temp = Path(env["UNIVER_OS_OUTPUT_DIR"]) / ".orphan-123.tmp"
         orphan_temp.write_bytes(b"partial output from an interrupted transfer")
-        server4, port4 = start_server(env)
+        server, port = start_server(env)
         check(not orphan_temp.exists(), "startup recovery removes abandoned OUTPUT temporary files")
-        check(status(env, port4, interrupted) == f"{interrupted} QUEUED",
+        check(status(env, port, interrupted) == f"{interrupted} QUEUED",
               "unfinished running job is restored to queue after Server restart")
-        recovery_worker, _ = start_worker(env, port4, 1)
+        recovery_worker, _ = start_worker(env, port, 1)
         check(recovery_worker.wait_line(rf"start id={re.escape(interrupted)}", timeout=5) is not None,
               "recovered interrupted job is reassigned")
-        rc, output, _ = client(env, "127.0.0.1", port4, "cancel", interrupted)
+        rc, output, _ = client(env, "127.0.0.1", port, "cancel", interrupted)
         check(rc == 0 and output == f"{interrupted} CANCELLED",
               "recovered running job accepts cancellation")
-        check(status(env, port4, interrupted) == f"{interrupted} CANCELLED",
+        check(status(env, port, interrupted) == f"{interrupted} CANCELLED",
               "recovered running job completes cancellation")
         recovery_worker.stop()
-        server4.stop()
 
-        server5, port5 = start_server(env)
-        pending = submit(env, port5, "echo recovered")
+        pending = submit(env, port, "echo recovered")
         text = "abc  def " * 1600
-        large = submit(env, port5, f"printf '%s' '{text}'")
-        check(status(env, port5, pending) == f"{pending} QUEUED", "new job is queued without a connected Worker")
-        server5.stop()
+        large = submit(env, port, f"printf '%s' '{text}'")
+        check(status(env, port, pending) == f"{pending} QUEUED", "new job is queued without a connected Worker")
+        server.stop()
         # Simulate an incomplete long submission at the end of the journal.
         with open(env["UNIVER_OS_JOURNAL"], "ab") as log:
             log.write(b"BEGIN 9000\nPART SUBMIT T1-99999 10 0 echo incomplete\n")
-        server6, port6 = start_server(env)
-        check(client(env, "127.0.0.1", port6, "status", "T1-99999")[0] != 0,
+        server, port = start_server(env)
+        rc, output, _ = client(env, "127.0.0.1", port, "status", "T1-99999")
+        check(rc == 2 and output == "T1-99999 UNKNOWN",
               "recovery ignores an incomplete submission")
-        check(status(env, port6, pending) == f"{pending} QUEUED",
+        check(status(env, port, pending) == f"{pending} QUEUED",
               "unfinished queued job is restored from journal after Server restart")
-        recovery_worker2, _ = start_worker(env, port6, 1)
-        check(wait_finished(env, port6, pending) == f"{pending} DONE 0",
+        recovery_worker, _ = start_worker(env, port, 1)
+        check(wait_finished(env, port, pending) == f"{pending} DONE 0",
               "recovered queued job is assigned and completed")
-        fetched = client(env, "127.0.0.1", port6, "fetch", pending, raw=True)
-        check(fetched.returncode == 0 and fetched.stdout == b"recovered\n",
+        check(fetch(env, port, pending) == b"recovered\n",
               "output from recovered queued job is fetchable")
-        check(wait_finished(env, port6, large) == f"{large} DONE 0" and
-              client(env, "127.0.0.1", port6, "fetch", large, raw=True).stdout == text.encode(),
+        check(wait_finished(env, port, large) == f"{large} DONE 0" and
+              fetch(env, port, large) == text.encode(),
               "a multi-record command survives restart and runs byte-for-byte")
-        recovery_worker2.stop()
-        server6.stop()
+        recovery_worker.stop()
+        server.stop()
 
     print("ALL WORKER/CLIENT INTEGRATION CHECKS PASSED")
 

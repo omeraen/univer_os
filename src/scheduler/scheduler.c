@@ -2,7 +2,7 @@
 
 // Ulugbek - Server & Scheduler.
 // Process-local queue: non-preemptive Priority with Aging, FIFO ties.
-#include "scheduler_internal.h"
+#include "scheduler.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -125,15 +125,12 @@ void scheduler_destroy(scheduler_t *s)
     free(s);
 }
 
-static sched_result_t enqueue(scheduler_t *s, const char *job_id,
-                              unsigned priority, bool check_duplicate)
+sched_result_t scheduler_enqueue_unique(scheduler_t *s, const char *job_id,
+                                        unsigned priority)
 {
     if (s == NULL || !valid_job_id(job_id) || priority > SCHED_PRIORITY_MAX)
         return SCHED_INVALID;
 
-    if (check_duplicate && (*find_job(&s->queued, job_id) != NULL ||
-                            *find_job(&s->active, job_id) != NULL))
-        return SCHED_DUPLICATE;
     if (s->next_order == 0)
         return SCHED_ID_EXHAUSTED;
 
@@ -147,18 +144,6 @@ static sched_result_t enqueue(scheduler_t *s, const char *job_id,
     job->next = s->queued;
     s->queued = job;
     return SCHED_OK;
-}
-
-sched_result_t scheduler_enqueue(scheduler_t *s, const char *job_id,
-                                 unsigned priority)
-{
-    return enqueue(s, job_id, priority, true);
-}
-
-sched_result_t scheduler_enqueue_unique(scheduler_t *s, const char *job_id,
-                                        unsigned priority)
-{
-    return enqueue(s, job_id, priority, false);
 }
 
 sched_result_t scheduler_cancel_queued(scheduler_t *s, const char *job_id)

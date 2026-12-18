@@ -1,5 +1,5 @@
 // Ulugbek - independent, process-local scheduler checks with mock labels.
-#include "scheduler.h"
+#include "dispatch.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -41,10 +41,10 @@ static void test_priority_and_aging(void)
     uint64_t now = 0;
     scheduler_t *s = new_scheduler(&now);
 
-    assert(scheduler_enqueue(s, "A", 2) == SCHED_OK);
-    assert(scheduler_enqueue(s, "B", 9) == SCHED_OK);
-    assert(scheduler_enqueue(s, "C", 5) == SCHED_OK);
-    assert(scheduler_enqueue(s, "D", 5) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "A", 2) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "B", 9) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "C", 5) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "D", 5) == SCHED_OK);
 
     sched_selection_t a = take(s, "B");
     assert(a.effective_priority == 9);
@@ -53,9 +53,9 @@ static void test_priority_and_aging(void)
     finish(s, take(s, "D"));
     finish(s, take(s, "A"));
 
-    assert(scheduler_enqueue(s, "old-low", 1) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "old-low", 1) == SCHED_OK);
     now = 8000;
-    assert(scheduler_enqueue(s, "new-high", 9) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "new-high", 9) == SCHED_OK);
     a = take(s, "old-low");
     assert(a.base_priority == 1 && a.effective_priority == 9);
     printf("aging trace: at %" PRIu64 " ms, %s base=%u effective=%u "
@@ -65,7 +65,7 @@ static void test_priority_and_aging(void)
     finish(s, take(s, "new-high"));
 
     now = 9000;
-    assert(scheduler_enqueue(s, "long-wait", 0) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "long-wait", 0) == SCHED_OK);
     now = UINT64_MAX;
     a = take(s, "long-wait");
     assert(a.effective_priority == 9);
@@ -81,15 +81,14 @@ static void test_tickets_and_cancellation(void)
     uint64_t now = 0;
     scheduler_t *s = new_scheduler(&now);
 
-    assert(scheduler_enqueue(s, "A", 4) == SCHED_OK);
-    assert(scheduler_enqueue(s, "B", 4) == SCHED_OK);
-    assert(scheduler_enqueue(s, "C", 4) == SCHED_OK);
-    assert(scheduler_enqueue(s, "D", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "A", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "B", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "C", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "D", 4) == SCHED_OK);
 
     sched_selection_t a = take(s, "A");
     sched_selection_t b = take(s, "B");
     assert(scheduler_cancel_queued(s, "A") == SCHED_BUSY);
-    assert(scheduler_enqueue(s, "A", 9) == SCHED_DUPLICATE);
     assert(scheduler_cancel_queued(s, "D") == SCHED_OK);
     assert(scheduler_cancel_queued(s, "D") == SCHED_NOT_FOUND);
 
@@ -112,11 +111,11 @@ static void test_requeue_preserves_order_and_age(void)
 {
     uint64_t now = 100;
     scheduler_t *s = new_scheduler(&now);
-    assert(scheduler_enqueue(s, "old", 1) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "old", 1) == SCHED_OK);
     sched_selection_t original = take(s, "old");
 
     now = 8100;
-    assert(scheduler_enqueue(s, "new-high", 9) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "new-high", 9) == SCHED_OK);
     assert(scheduler_requeue(s, original.ticket) == SCHED_OK);
     assert(scheduler_requeue(s, original.ticket) == SCHED_NOT_FOUND);
     assert(scheduler_finish(s, original.ticket) == SCHED_NOT_FOUND);
@@ -129,8 +128,8 @@ static void test_requeue_preserves_order_and_age(void)
     finish(s, returned);
     finish(s, take(s, "new-high"));
 
-    assert(scheduler_enqueue(s, "fifo-first", 4) == SCHED_OK);
-    assert(scheduler_enqueue(s, "fifo-second", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "fifo-first", 4) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "fifo-second", 4) == SCHED_OK);
     original = take(s, "fifo-first");
     assert(scheduler_requeue(s, original.ticket) == SCHED_OK);
     returned = take(s, "fifo-first");
@@ -147,22 +146,37 @@ static void test_validation(void)
     uint64_t now = 0;
     scheduler_t *s = new_scheduler(&now);
 
-    assert(scheduler_enqueue(s, "T12-1", 3) == SCHED_OK);
-    assert(scheduler_enqueue(s, "T12-1", 4) == SCHED_DUPLICATE);
-    assert(scheduler_enqueue(s, "invalid id", 5) == SCHED_INVALID);
-    assert(scheduler_enqueue(s, "", 5) == SCHED_INVALID);
-    assert(scheduler_enqueue(s, "T12-2", 10) == SCHED_INVALID);
+    assert(scheduler_enqueue_unique(s, "T12-1", 3) == SCHED_OK);
+    assert(scheduler_enqueue_unique(s, "invalid id", 5) == SCHED_INVALID);
+    assert(scheduler_enqueue_unique(s, "", 5) == SCHED_INVALID);
+    assert(scheduler_enqueue_unique(s, "T12-2", 10) == SCHED_INVALID);
     char long_id[SCHED_JOB_ID_BYTES + 1];
     memset(long_id, 'x', sizeof long_id - 1);
     long_id[sizeof long_id - 1] = '\0';
-    assert(scheduler_enqueue(s, long_id, 0) == SCHED_INVALID);
+    assert(scheduler_enqueue_unique(s, long_id, 0) == SCHED_INVALID);
     assert(scheduler_finish(s, 0) == SCHED_INVALID);
 
     assert(scheduler_try_take(s, NULL) == SCHED_INVALID);
     assert(scheduler_cancel_queued(s, "") == SCHED_INVALID);
     finish(s, take(s, "T12-1"));
     scheduler_destroy(s);
-    puts("PASS invalid input and duplicate labels");
+    puts("PASS invalid scheduler input");
+}
+
+static void test_duplicate_ids(void)
+{
+    dispatcher_t *d = dispatcher_create();
+    dispatch_worker_t *worker;
+    dispatch_assignment_t job;
+    assert(d != NULL);
+    assert(dispatcher_enqueue(d, "T1-1", 10, 3, "true") == SCHED_OK);
+    assert(dispatcher_enqueue(d, "T1-1", 10, 9, "false") == SCHED_DUPLICATE);
+    assert(dispatcher_register(d, 1, &worker) == SCHED_OK);
+    assert(dispatcher_next(worker, &job) == SCHED_OK);
+    assert(job.selection.base_priority == 3 && strcmp(job.command, "true") == 0);
+    assert(dispatcher_enqueue(d, "T1-1", 10, 9, "false") == SCHED_DUPLICATE);
+    dispatcher_destroy(d);
+    puts("PASS dispatcher rejects duplicate queued and running IDs");
 }
 
 static void test_batch(void)
@@ -174,7 +188,7 @@ static void test_batch(void)
     uint64_t tickets[TOTAL];
     for (unsigned i = 0; i < TOTAL; ++i) {
         snprintf(id, sizeof id, "meta-%u", i);
-        assert(scheduler_enqueue(s, id, i % PRIORITIES) == SCHED_OK);
+        assert(scheduler_enqueue_unique(s, id, i % PRIORITIES) == SCHED_OK);
     }
 
     /* Each priority forms a FIFO group even with every attempt in flight. */
@@ -198,6 +212,7 @@ int main(void)
     test_tickets_and_cancellation();
     test_requeue_preserves_order_and_age();
     test_validation();
+    test_duplicate_ids();
     test_batch();
     return 0;
 }

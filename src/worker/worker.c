@@ -10,12 +10,14 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -24,16 +26,41 @@ enum {
     REPLY_RING = 2048,
     JOB_ID_MAX = 64,
     TICKET_MAX = 24,
-    LAUNCH_FAILED_EXIT = 126
+    LAUNCH_FAILED_EXIT = 126,
+    /* Reserve the rest of the two seconds for local cleanup and joins. */
+    SHUTDOWN_IO_MS = 1250,
+    SEND_RECHECK_MS = 100
 };
 
 static volatile sig_atomic_t g_signal;
 static volatile sig_atomic_t g_wake_fd = -1;
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "signal handler needs lock-free deadline stores");
+static atomic_llong g_shutdown_deadline;
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* All writers and the reader share the same deadline, including a writer
+ * already holding send_lock when the signal arrives. */
+static int shutdown_time_left(void)
+{
+    int64_t deadline = atomic_load(&g_shutdown_deadline);
+    if (!deadline) return -1;
+    int64_t left = deadline - now_ms();
+    return left > 0 ? (int)left : 0;
+}
 
 static void on_signal(int signo)
 {
     int saved = errno;
-    g_signal = signo;
+    if (!g_signal) {
+        g_signal = signo;
+        atomic_store(&g_shutdown_deadline, now_ms() + SHUTDOWN_IO_MS);
+    }
     if (g_wake_fd >= 0) (void)write((int)g_wake_fd, "s", 1);
     errno = saved;
 }
@@ -82,9 +109,11 @@ static void logf_err(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fputs("worker: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
+    funlockfile(stderr);
     va_end(ap);
 }
 
@@ -122,10 +151,18 @@ static int write_all(int fd, const void *data, size_t length)
 {
     const char *p = data;
     while (length) {
-        ssize_t n = send(fd, p, length, MSG_NOSIGNAL);
+        int left = shutdown_time_left();
+        if (left == 0) { errno = ETIMEDOUT; return -1; }
+        ssize_t n = send(fd, p, length, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) { p += n; length -= (size_t)n; }
         else if (n < 0 && errno == EINTR) continue;
-        else return -1;
+        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* Job threads mask SIGTERM. Recheck the deadline even when the
+             * socket was already full before shutdown began. */
+            struct pollfd out = { .fd = fd, .events = POLLOUT };
+            int timeout = left < 0 ? SEND_RECHECK_MS : left;
+            if (poll(&out, 1, timeout) < 0 && errno != EINTR) return -1;
+        } else return -1;
     }
     return 0;
 }
@@ -224,9 +261,7 @@ static void wake_reader(worker_t *w)
     (void)write(w->wake_wr, "w", 1);
 }
 
-/* The socket remains open for a graceful SIGINT/SIGTERM so each active job can
- * send OUTPUT and FINISH. A real connection loss is the only reason to shut it
- * down immediately. */
+/* Stop all socket I/O on connection loss or expiry of the shutdown deadline. */
 static void connection_lost(worker_t *w)
 {
     pthread_mutex_lock(&w->lock);
@@ -290,7 +325,7 @@ static void run_job(worker_t *w, const job_t *job, exec_job_t *exec_job, unsigne
     if (exec_job && exec_job_run(exec_job, &result) == 0) {
         format_outcome(&result, outcome, sizeof outcome);
         pthread_mutex_lock(&w->lock);
-        bool shutdown_kill = w->graceful && w->shutdown_kill[slot];
+        bool shutdown_kill = w->shutdown_kill[slot];
         bool disconnected = w->disconnected;
         pthread_mutex_unlock(&w->lock);
         if (shutdown_kill && result.outcome == EXEC_CANCELLED)
@@ -350,6 +385,8 @@ static void *job_thread(void *argument)
         w->running_jobs[slot] = NULL;
         w->shutdown_kill[slot] = false;
         if (w->active_count) --w->active_count;
+        /* The last ACK may have arrived before active_count reached zero. */
+        if (w->graceful && !w->active_count) wake_reader(w);
         pthread_cond_broadcast(&w->work);
         pthread_mutex_unlock(&w->lock);
         exec_job_free(ej);
@@ -497,7 +534,7 @@ static bool handle_line(worker_t *w, char *line)
     return true;
 }
 
-typedef enum { LINE_OK, LINE_EOF, LINE_STOP, LINE_ERROR } line_status_t;
+typedef enum { LINE_OK, LINE_EOF, LINE_STOP, LINE_TIMEOUT, LINE_ERROR } line_status_t;
 
 /* The returned line lives in the receive buffer until the next call. */
 static line_status_t read_frame(worker_t *w, char **line, bool draining)
@@ -509,6 +546,9 @@ static line_status_t read_frame(worker_t *w, char **line, bool draining)
     }
     size_t scanned = 0;
     for (;;) {
+        if (!draining && (g_signal || is_stopping(w))) return LINE_STOP;
+        int timeout = draining ? shutdown_time_left() : -1;
+        if (timeout == 0) return LINE_TIMEOUT;
         char *nl = w->rlen > scanned ? memchr(w->rbuf + scanned, '\n', w->rlen - scanned) : NULL;
         if (nl) {
             *nl = '\0';
@@ -525,18 +565,23 @@ static line_status_t read_frame(worker_t *w, char **line, bool draining)
             w->rbuf = buf;
             w->rcap = capacity;
         }
-        if (!draining && (g_signal || is_stopping(w))) return LINE_STOP;
         struct pollfd fds[2] = {
             { .fd = w->sock, .events = POLLIN },
-            { .fd = draining ? -1 : w->wake_rd, .events = POLLIN }
+            { .fd = w->wake_rd, .events = POLLIN }
         };
-        if (poll(fds, 2, -1) < 0) {
+        int ready = poll(fds, 2, timeout);
+        if (ready == 0) return LINE_TIMEOUT;
+        if (ready < 0) {
             if (errno == EINTR) continue;
             logf_err("poll: %s", strerror(errno)); return LINE_ERROR;
         }
-        if (!draining && (fds[1].revents & POLLIN)) return LINE_STOP;
+        if (fds[1].revents & POLLIN) {
+            char buf[64];
+            (void)read(w->wake_rd, buf, sizeof buf);
+            return LINE_STOP;
+        }
         if (fds[0].revents) {
-            ssize_t n = recv(w->sock, w->rbuf + w->rlen, w->rcap - w->rlen, 0);
+            ssize_t n = recv(w->sock, w->rbuf + w->rlen, w->rcap - w->rlen, MSG_DONTWAIT);
             if (n > 0) {
                 if (memchr(w->rbuf + w->rlen, '\0', (size_t)n)) { logf_err("NUL byte in protocol frame"); return LINE_ERROR; }
                 w->rlen += (size_t)n;
@@ -662,8 +707,8 @@ int main(int argc, char **argv)
 
     if (g_signal && !is_disconnected(w)) {
         graceful_stop(w);
-        /* Keep the socket reader alive while all in-flight jobs persist output,
-         * send FINISH and receive the server's acknowledgements. */
+        /* Reports are best effort. A stalled server must not delay reaping
+         * or keep the worker alive past the shutdown deadline. */
         for (;;) {
             pthread_mutex_lock(&w->lock);
             unsigned active = w->active_count;
@@ -671,7 +716,12 @@ int main(int argc, char **argv)
             if (active == 0 && expected_count(w) == 0) break;
             char *line;
             line_status_t st = read_frame(w, &line, true);
-            if (st == LINE_OK) {
+            /* A timed-out writer can shut down the socket before poll returns. */
+            if (st == LINE_TIMEOUT || shutdown_time_left() == 0) {
+                logf_err("shutdown deadline reached before server acknowledged results");
+                connection_lost(w);
+                break;
+            } else if (st == LINE_OK) {
                 if (!handle_line(w, line)) { status = 1; connection_lost(w); break; }
             } else if (st == LINE_EOF || st == LINE_ERROR) {
                 logf_err("connection lost while draining shutdown results");
@@ -686,7 +736,7 @@ int main(int argc, char **argv)
     }
 
     for (unsigned i = 0; i < w->started; ++i) (void)pthread_join(w->threads[i], NULL);
-    if (w->disconnected) status = 1;
+    if (w->disconnected && !w->graceful) status = 1;
     for (job_t *j = w->queue_head, *next; j; j = next) { next = j->next; free_job(j); }
     if (w->sock >= 0) close(w->sock);
     g_wake_fd = -1;

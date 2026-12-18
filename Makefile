@@ -14,7 +14,7 @@ CLIENT_SRC = src/client/client.c src/protocol/protocol.c
 .PHONY: all clean check check-dispatch check-scheduler check-worker check-executor
 all: server worker client
 
-server: $(SERVER_SRC) include/dispatch.h include/scheduler.h src/scheduler/scheduler_internal.h \
+server: $(SERVER_SRC) include/dispatch.h include/scheduler.h \
         src/journal.h include/jobs.h include/recovery.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SERVER_SRC) $(LDFLAGS) $(LDLIBS) -o $@
 

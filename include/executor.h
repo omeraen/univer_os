@@ -19,15 +19,8 @@
 
 #include <stdio.h>
 #include <stddef.h>
-#include <sys/types.h>
 
 typedef struct exec_job exec_job_t; /* opaque handle */
-
-typedef enum {
-    EXEC_STATE_NEW,      /* created, exec_job_run() not called yet */
-    EXEC_STATE_RUNNING,  /* exec_job_run() is executing */
-    EXEC_STATE_FINISHED  /* exec_job_run() returned */
-} exec_state_t;
 
 typedef enum {
     EXEC_EXITED,     /* normal exit; see exit_code (0 is success) */
@@ -66,10 +59,6 @@ int exec_job_run(exec_job_t *job, exec_result_t *result);
  * run returns EXEC_CANCELLED without starting a process. If the process had
  * already exited by itself, its real outcome is reported instead. */
 void exec_job_cancel(exec_job_t *job);
-
-exec_state_t exec_job_state(exec_job_t *job);
-/* PID of the running child, or -1 when no child is running. */
-pid_t exec_job_pid(exec_job_t *job);
 
 /* Close the temporary output file. Safe on a zeroed or already freed result. */
 void exec_result_free(exec_result_t *result);
