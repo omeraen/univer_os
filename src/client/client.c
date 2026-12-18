@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,17 +79,18 @@ static int send_and_read_reply(const char *host, uint64_t port,
 static int run_submit(const char *host, uint64_t port,
                       const char *command, uint64_t timeout, uint64_t priority)
 {
-    char frame[PROTOCOL_FRAME_MAX];
-    int len = protocol_encode_submit(frame, sizeof frame, timeout, priority, command);
+    char *frame;
+    int len = protocol_encode_submit(&frame, timeout, priority, command);
     if (len < 0) {
-        fprintf(stderr, "client: invalid submit request\n");
-        return EXIT_USAGE_OR_UNKNOWN;
+        perror("client: build submission");
+        return EXIT_FAIL;
     }
 
     char response[PROTOCOL_FRAME_MAX];
     protocol_reply_t reply;
     int rc = send_and_read_reply(host, port, frame, (size_t)len,
                                  response, sizeof response, &reply, NULL);
+    free(frame);
     if (rc != EXIT_OK) return rc;
 
     if (reply.kind == PROTO_REPLY_OK_SUBMIT) {

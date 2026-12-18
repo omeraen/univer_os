@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +43,6 @@ struct exec_job {
     pthread_mutex_t lock;       /* protects the fields below */
     exec_state_t state;
     bool cancel_requested;
-    size_t max_output;
     pid_t pid;
     int cancel_pipe[2];         /* self-pipe: [0] polled, [1] written by cancel */
 };
@@ -128,66 +128,45 @@ static void kill_group(pid_t pid)
         (void)kill(pid, SIGKILL);
 }
 
-/* ---- output buffer ---------------------------------------------------- */
-
-typedef struct {
-    char *data;
-    size_t len, cap, max;
-    bool truncated;
-} outbuf_t;
-
-static void outbuf_append(outbuf_t *b, const char *src, size_t n)
+/* Keep combined output in an unlinked file. Other jobs may fork while
+ * this file is open, so create it with close-on-exec already set. */
+static FILE *open_output(void)
 {
-    size_t room = b->max > b->len ? b->max - b->len : 0;
-    size_t take = n < room ? n : room;
-    if (take < n)
-        b->truncated = true;           /* keep draining, drop the excess */
-    if (take == 0)
-        return;
-    if (b->len + take + 1 > b->cap) {  /* +1 for the terminating NUL */
-        size_t cap = b->cap ? b->cap : 4096;
-        while (cap < b->len + take + 1) {
-            if (cap > SIZE_MAX / 2) {
-                b->truncated = true;
-                return;
-            }
-            cap *= 2;
-        }
-        char *bigger = realloc(b->data, cap);
-        if (!bigger) {                 /* out of memory: degrade, don't crash */
-            b->truncated = true;
-            return;
-        }
-        b->data = bigger;
-        b->cap = cap;
+    char path[] = "/tmp/univer-os-output-XXXXXX";
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *file = unlink(path) == 0 ? fdopen(fd, "w+b") : NULL;
+    if (!file) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
     }
-    memcpy(b->data + b->len, src, take);
-    b->len += take;
-    b->data[b->len] = '\0';
+    return file;
 }
 
-/* Read everything currently available. The pipe is non-blocking. */
-static void read_available(int fd, outbuf_t *out, bool *eof)
+/* Return to poll after each chunk to check cancellation and the deadline
+ * even when the child continuously fills the pipe. */
+static int read_output(int fd, exec_result_t *out, bool *eof)
 {
     char chunk[READ_CHUNK];
-    while (!*eof) {
-        ssize_t n = read(fd, chunk, sizeof chunk);
-        if (n > 0) {
-            outbuf_append(out, chunk, (size_t)n);
-        } else if (n == 0) {
-            *eof = true;
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;
-        } else {
-            *eof = true;               /* unexpected read error: stop reading */
+    ssize_t n = read(fd, chunk, sizeof chunk);
+    if (n > 0) {
+        if (!out->output) {
+            out->output = open_output();
+            if (!out->output) return -1;
         }
+        if (fwrite(chunk, 1, (size_t)n, out->output) != (size_t)n) return -1;
+        out->output_len += (size_t)n;
+    } else if (n == 0) {
+        *eof = true;
+    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        return -1;
     }
+    return 0;
 }
 
 /* After the group was killed: wait (bounded) for the write ends to close. */
-static void drain_until_eof(int fd, outbuf_t *out, bool *eof)
+static int drain_until_eof(int fd, exec_result_t *out, bool *eof)
 {
     int64_t until = now_ms() + DRAIN_AFTER_KILL_MS;
     while (!*eof) {
@@ -198,10 +177,11 @@ static void drain_until_eof(int fd, outbuf_t *out, bool *eof)
         int rc = poll(&p, 1, (int)left);
         if (rc < 0 && errno == EINTR)
             continue;
-        if (rc <= 0)
-            break;
-        read_available(fd, out, eof);
+        if (rc < 0) return -1;
+        if (rc == 0) break;
+        if (read_output(fd, out, eof) < 0) return -1;
     }
+    return 0;
 }
 
 /* ---- public API ------------------------------------------------------- */
@@ -222,7 +202,6 @@ exec_job_t *exec_job_new(const char *command, unsigned timeout_s)
         return NULL;
     }
     job->timeout_s = timeout_s;
-    job->max_output = EXEC_DEFAULT_MAX_OUTPUT;
     job->state = EXEC_STATE_NEW;
     job->pid = -1;
     job->cancel_pipe[0] = job->cancel_pipe[1] = -1;
@@ -246,15 +225,6 @@ exec_job_t *exec_job_new(const char *command, unsigned timeout_s)
         return NULL;
     }
     return job;
-}
-
-void exec_job_set_output_limit(exec_job_t *job, size_t max_bytes)
-{
-    if (!job)
-        return;
-    pthread_mutex_lock(&job->lock);
-    job->max_output = max_bytes;
-    pthread_mutex_unlock(&job->lock);
 }
 
 void exec_job_cancel(exec_job_t *job)
@@ -340,7 +310,6 @@ int exec_job_run(exec_job_t *job, exec_result_t *result)
     }
     job->state = EXEC_STATE_RUNNING;
     bool precancelled = job->cancel_requested;
-    outbuf_t out = { .max = job->max_output };
     pthread_mutex_unlock(&job->lock);
 
     int64_t start = now_ms();
@@ -421,8 +390,10 @@ int exec_job_run(exec_job_t *job, exec_result_t *result)
             reason = child_has_exited(pid) ? STOP_EXIT : STOP_CANCEL;
             break;
         }
-        if (i_out >= 0 && fds[i_out].revents)
-            read_available(pipefd[0], &out, &eof);
+        if (i_out >= 0 && fds[i_out].revents && read_output(pipefd[0], result, &eof) < 0) {
+            err = errno;
+            break;
+        }
         if ((i_pid < 0 || (fds[i_pid].revents & POLLIN)) && child_has_exited(pid)) {
             reason = STOP_EXIT;
             break;
@@ -430,10 +401,7 @@ int exec_job_run(exec_job_t *job, exec_result_t *result)
     }
 
 reap:
-    /* 1) take what is already in the pipe, 2) kill every remaining member of
-     * the group (also after a normal exit: no orphaned `cmd &`), 3) collect the
-     * status, 4) read the tail of the output until EOF. */
-    read_available(pipefd[0], &out, &eof);
+    /* Stop all writers before draining the remaining bytes from the pipe. */
     kill_group(pid);
     {
         pid_t w;
@@ -447,7 +415,7 @@ reap:
             have_status = true;
         }
     }
-    drain_until_eof(pipefd[0], &out, &eof);
+    if (!err && drain_until_eof(pipefd[0], result, &eof) < 0) err = errno;
 
 build_result:
     if (have_status)
@@ -455,13 +423,7 @@ build_result:
     else if (reason == STOP_CANCEL && !err)
         result->outcome = EXEC_CANCELLED;      /* cancelled before any process */
     result->elapsed_ms = (long)(now_ms() - start);
-    result->output_truncated = out.truncated;
-    if (!err) {
-        if (!out.data)
-            out.data = calloc(1, 1);           /* "no output" is "" and not NULL */
-        if (!out.data)
-            err = ENOMEM;
-    }
+    if (!err && result->output && fseeko(result->output, 0, SEEK_SET) < 0) err = errno;
 
 cleanup:
     if (pipefd[0] >= 0)
@@ -475,13 +437,10 @@ cleanup:
     job->state = EXEC_STATE_FINISHED;
     pthread_mutex_unlock(&job->lock);
     if (err) {
-        free(out.data);
-        memset(result, 0, sizeof *result);
+        exec_result_free(result);
         errno = err;
         return -1;
     }
-    result->output = out.data;
-    result->output_len = out.len;
     return 0;
 }
 
@@ -489,7 +448,7 @@ void exec_result_free(exec_result_t *result)
 {
     if (!result)
         return;
-    free(result->output);
+    if (result->output) fclose(result->output);
     memset(result, 0, sizeof *result);
 }
 

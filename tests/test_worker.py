@@ -65,19 +65,19 @@ def client(env, *args, raw=False):
     return result.returncode, result.stdout.decode(errors="replace").strip(), result.stderr.decode(errors="replace")
 
 
-def make_env(data_dir, offers_file):
+def make_env(data_dir):
     env = os.environ.copy()
     env.update({
+        "LC_ALL": "C",
         "UNIVER_OS_BIND_ADDR": "127.0.0.1",
         "UNIVER_OS_JOURNAL": str(Path(data_dir) / "jobs.log"),
         "UNIVER_OS_OUTPUT_DIR": str(Path(data_dir) / "out"),
-        "UNIVER_OS_OFFERS_FILE": str(offers_file),
     })
     return env
 
 
-def start_server(env):
-    server = Proc([SERVER, "0"], env)
+def start_server(env, port=0):
+    server = Proc([SERVER, str(port)], env)
     first = server.wait_line(r"server: listening on port \d+", timeout=5)
     assert first, server.text()
     port = int(re.search(r"port (\d+)", first).group(1))
@@ -91,6 +91,8 @@ def start_worker(env, port, k=None):
     worker = Proc(argv, env)
     line = worker.wait_line(r"worker: registered", timeout=8)
     assert line, worker.text()
+    expected = f"worker: connected to 127.0.0.1:{port}, K={k if k is not None else 1}"
+    assert worker.lines[0] == expected, (worker.lines[0], expected)
     return worker, line
 
 
@@ -99,7 +101,7 @@ def submit(env, port, command, timeout=20, priority=None):
     if priority is not None:
         args.append(priority)
     rc, output, error = client(env, *args)
-    assert rc == 0 and output and "\n" not in output and " " not in output, (rc, output, error)
+    assert rc == 0 and re.fullmatch(r"T1-[1-9][0-9]*", output), (rc, output, error)
     return output
 
 
@@ -130,21 +132,79 @@ def read_line(sock):
     return bytes(buf[:-1]).decode()
 
 
+def check_default_worker():
+    print("== Default command execution and Team 1 IDs")
+    with tempfile.TemporaryDirectory(prefix="worker-default-") as data:
+        env = make_env(data)
+        server, port = start_server(env)
+        worker = None
+        try:
+            worker, line = start_worker(env, port)
+            check(line == "worker: registered K=1", "./worker host port defaults to K=1")
+            a = submit(env, port, "exit 3", 10)
+            b = submit(env, port, "ls /nonexistent", 10)
+            check((a, b) == ("T1-1", "T1-2"), "new journal starts with consecutive Team 1 IDs")
+            check(wait_finished(env, port, a, 4) == f"{a} DONE 3", "shell exit code is preserved")
+            check(wait_finished(env, port, b, 4) == f"{b} DONE 2" and
+                  "No such file" in client(env, "127.0.0.1", port, "fetch", b)[1],
+                  "failed command captures stderr")
+            pipeline = submit(env, port, "printf '%s' 'a b' | tr a-z A-Z", 10)
+            check(wait_finished(env, port, pipeline, 4) == f"{pipeline} DONE 0" and
+                  client(env, "127.0.0.1", port, "fetch", pipeline, raw=True).stdout == b"A B",
+                  "commands preserve quotes, spaces and pipelines")
+            long_job = submit(env, port, "sleep 100", 2)
+            check(wait_finished(env, port, long_job, 4) == f"{long_job} KILLED TIMEOUT",
+                  "sleep 100 times out on the default worker")
+        finally:
+            if worker:
+                worker.stop()
+            server.stop()
+
+
+def check_crash_recovery():
+    print("== Row 13: restart on the same port after SIGKILL")
+    with tempfile.TemporaryDirectory(prefix="worker-crash-") as data:
+        env = make_env(data)
+        server, port = start_server(env)
+        worker = None
+        try:
+            worker, _ = start_worker(env, port, 1)
+            a = submit(env, port, "echo a", 10)
+            assert wait_finished(env, port, a, 2) == f"{a} DONE 0"
+            b = submit(env, port, "sleep 4", 20)
+            c = submit(env, port, "echo c", 10)
+            assert worker.wait_line(rf"start id={b} ", timeout=2)
+            check(status(env, port, b) == f"{b} RUNNING" and status(env, port, c) == f"{c} QUEUED",
+                  "one completed, one running and one queued when the server dies")
+            server.stop(signal.SIGKILL)
+            worker.stop()
+            server, _ = start_server(env, port)
+            check(all(status(env, port, j) == f"{j} QUEUED" for j in (b, c)),
+                  "both unfinished jobs return to the queue")
+            worker, _ = start_worker(env, port, 1)
+            first = worker.wait_line(r"worker: start id=", timeout=2)
+            check(first and first.startswith(f"worker: start id={b} "),
+                  "replay preserves FIFO order for equal priorities")
+            for job in (a, b, c):
+                check(wait_finished(env, port, job, 12) == f"{job} DONE 0", f"{job} completed")
+            for job, expected in ((a, b"a\n"), (c, b"c\n")):
+                response = client(env, "127.0.0.1", port, "fetch", job, raw=True)
+                check(response.returncode == 0 and response.stdout == expected, f"{job} output restored")
+            d = submit(env, port, "echo d", 10)
+            check((a, b, c, d) == ("T1-1", "T1-2", "T1-3", "T1-4"),
+                  "next ID continues the sequence after SIGKILL")
+            assert wait_finished(env, port, d, 2) == f"{d} DONE 0"
+        finally:
+            if worker:
+                worker.stop()
+            server.stop()
+
+
 def main():
-    failures = 0
+    check_default_worker()
+    check_crash_recovery()
     with tempfile.TemporaryDirectory(prefix="worker-tests-") as data:
-        offer_file = Path(data) / "worker.offers"
-        commands = [
-            "echo Hello",
-            "printf 'out\\n'; printf 'err\\n' >&2",
-            "printf 'A\\000B'",
-            "head -c 3000000 /dev/zero | tr '\\0' x",
-            "sleep 2",
-            "sleep 30",
-            "echo permitted",
-        ]
-        offer_file.write_text("# worker exact command allow-list\n" + "\n".join(commands) + "\n")
-        env = make_env(data, offer_file)
+        env = make_env(data)
 
         print("== Worker CLI contract")
         bad_port = subprocess.run([WORKER, "127.0.0.1", "0"], cwd=ROOT, env=env, capture_output=True)
@@ -152,6 +212,9 @@ def main():
         bad_k_text = subprocess.run([WORKER, "127.0.0.1", "5000", "abc"], cwd=ROOT, env=env, capture_output=True)
         bad_k_range = subprocess.run([WORKER, "127.0.0.1", "5000", "257"], cwd=ROOT, env=env, capture_output=True)
         help_result = subprocess.run([WORKER, "--help"], cwd=ROOT, env=env, capture_output=True, text=True)
+        extra_arg = subprocess.run([WORKER, "127.0.0.1", "5000", "1", "extra"],
+                                   cwd=ROOT, env=env, capture_output=True)
+        check(extra_arg.returncode == 2, "worker rejects arguments after K")
         check(bad_port.returncode == 2, "invalid port rejected")
         check(bad_k.returncode == 2 and bad_k_text.returncode == 2 and bad_k_range.returncode == 2,
               "invalid K rejected")
@@ -172,7 +235,7 @@ def main():
                                     cwd=ROOT, env=env, capture_output=True)
         check(bad_client.returncode == 2, "client rejects invalid port with exit 2")
 
-        print("== default K=1 and output/FETCH end-to-end")
+        print("== Unknown IDs and cancellation before a worker connects")
         server, port = start_server(env)
         unk_status = client(env, "127.0.0.1", port, "status", "T12-99999", raw=True)
         unk_cancel = client(env, "127.0.0.1", port, "cancel", "T12-99999", raw=True)
@@ -181,12 +244,19 @@ def main():
               unk_cancel.returncode == 2 and unk_cancel.stdout.decode().strip() == "T12-99999 UNKNOWN" and
               unk_fetch.returncode == 2 and unk_fetch.stdout.decode().strip() == "T12-99999 UNKNOWN",
               "unknown job ID prints <id> UNKNOWN and exits with 2 across verbs")
-        default_env = env.copy()
-        default_env.pop("UNIVER_OS_OFFERS_FILE", None)
-        default_worker, default_line = start_worker(default_env, port)
-        check("K=1" in default_line, "./worker host port defaults to K=1")
-        check("offers=15" in default_line, "Worker loads its local worker.offers file by default")
-        check(default_worker.stop() == 0, "idle worker shuts down cleanly")
+        queued = submit(env, port, "echo waiting")
+        check(status(env, port, queued) == f"{queued} QUEUED", "job waits while no worker is connected")
+        unfinished_fetch = client(env, "127.0.0.1", port, "fetch", queued, raw=True)
+        check(unfinished_fetch.returncode == 1 and unfinished_fetch.stdout == b"" and
+              unfinished_fetch.stderr.decode().strip() == f"{queued} NOT FINISHED",
+              "fetch on unfinished job prints <id> NOT FINISHED to stderr and nothing to stdout")
+        rc, output, _ = client(env, "127.0.0.1", port, "cancel", queued)
+        check(rc == 0 and output == f"{queued} CANCELLED", "queued job can be cancelled")
+        check(status(env, port, queued) == f"{queued} CANCELLED", "queued cancellation is terminal")
+
+        print("== Worker registration and output/FETCH end-to-end")
+        idle, _ = start_worker(env, port)
+        check(idle.stop() == 0, "idle worker shuts down cleanly")
 
         worker, worker_line = start_worker(env, port, 2)
         check("K=2" in worker_line, "./worker host port 2 registers K=2")
@@ -196,17 +266,17 @@ def main():
         fetched = client(env, "127.0.0.1", port, "fetch", hello, raw=True)
         check(fetched.returncode == 0 and fetched.stdout == b"Hello\n", "fetch returns byte-exact stdout")
 
-        both = submit(env, port, commands[1], priority=3)
+        both = submit(env, port, "printf 'out\\n'; printf 'err\\n' >&2", priority=3)
         check(wait_finished(env, port, both) == f"{both} DONE 0", "stdout and stderr task completed")
         fetched = client(env, "127.0.0.1", port, "fetch", both, raw=True)
         check(fetched.stdout == b"out\nerr\n", "fetch preserves stdout and stderr bytes in write order")
 
-        binary = submit(env, port, commands[2])
+        binary = submit(env, port, "printf 'A\\000B'")
         wait_finished(env, port, binary)
         fetched = client(env, "127.0.0.1", port, "fetch", binary, raw=True)
         check(fetched.stdout == b"A\x00B", "binary NUL bytes survive OUTPUT and FETCH")
 
-        big = submit(env, port, commands[3], timeout=30)
+        big = submit(env, port, "head -c 3000000 /dev/zero | tr '\\0' x", timeout=30)
         check(wait_finished(env, port, big, timeout=30) == f"{big} DONE 0", "multi-megabyte result finishes")
         fetched = client(env, "127.0.0.1", port, "fetch", big, raw=True)
         check(fetched.returncode == 0 and len(fetched.stdout) == 3_000_000 and set(fetched.stdout) == {ord('x')},
@@ -214,24 +284,13 @@ def main():
 
         print("== Parallel slots and Priority queue integration")
         parallel_ids = [submit(env, port, "sleep 2", timeout=10) for _ in range(3)]
+        check(status(env, port, parallel_ids[2]) == f"{parallel_ids[2]} QUEUED",
+              "third task waits while both slots are occupied")
         started = time.monotonic()
         results = [wait_finished(env, port, jid, timeout=12) for jid in parallel_ids]
         elapsed = time.monotonic() - started
         check(all(x.endswith(" DONE 0") for x in results), "all three tasks complete with K=2")
         check(elapsed < 5.5, f"K=2 executes three sleep tasks in parallel ({elapsed:.2f}s)")
-
-        print("== Server-side OFFER filtering and queued cancellation")
-        allowed = submit(env, port, "echo permitted")
-        denied = submit(env, port, "echo not-in-offer")
-        check(wait_finished(env, port, allowed) == f"{allowed} DONE 0", "offered exact command is assigned")
-        check(status(env, port, denied) == f"{denied} QUEUED", "non-offered command remains queued")
-        unfinished_fetch = client(env, "127.0.0.1", port, "fetch", denied, raw=True)
-        check(unfinished_fetch.returncode == 1 and unfinished_fetch.stdout == b"" and
-              unfinished_fetch.stderr.decode().strip() == f"{denied} NOT FINISHED",
-              "fetch on unfinished job prints <id> NOT FINISHED to stderr and nothing to stdout")
-        rc, output, _ = client(env, "127.0.0.1", port, "cancel", denied)
-        check(rc == 0 and output == f"{denied} CANCELLED", "queued job can be cancelled")
-        check(status(env, port, denied) == f"{denied} CANCELLED", "queued cancellation is terminal")
 
         print("== CANCEL of a running process")
         cancel_id = submit(env, port, "sleep 30", timeout=40)
@@ -249,8 +308,6 @@ def main():
         disconnect_peer.settimeout(5)
         disconnect_peer.sendall(b"WORKER 1\n")
         check(read_line(disconnect_peer) == "OK WORKER", "mock cancellation peer registered")
-        disconnect_peer.sendall(b"OFFER sleep 30\n")
-        check(read_line(disconnect_peer) == "OK OFFER", "mock cancellation peer offered the target command")
         disconnect_cancel_id = submit(env, port, "sleep 30", timeout=40)
         assignment = read_line(disconnect_peer)
         check(assignment.startswith(f"JOB {disconnect_cancel_id} "),
@@ -332,44 +389,30 @@ def main():
         server4.stop()
 
         server5, port5 = start_server(env)
-        pending = submit(env, port5, "echo permitted")
+        pending = submit(env, port5, "echo recovered")
+        text = "abc  def " * 1600
+        large = submit(env, port5, f"printf '%s' '{text}'")
         check(status(env, port5, pending) == f"{pending} QUEUED", "new job is queued without a connected Worker")
         server5.stop()
+        # Simulate an incomplete long submission at the end of the journal.
+        with open(env["UNIVER_OS_JOURNAL"], "ab") as log:
+            log.write(b"BEGIN 9000\nPART SUBMIT T1-99999 10 0 echo incomplete\n")
         server6, port6 = start_server(env)
+        check(client(env, "127.0.0.1", port6, "status", "T1-99999")[0] != 0,
+              "recovery ignores an incomplete submission")
         check(status(env, port6, pending) == f"{pending} QUEUED",
               "unfinished queued job is restored from journal after Server restart")
         recovery_worker2, _ = start_worker(env, port6, 1)
         check(wait_finished(env, port6, pending) == f"{pending} DONE 0",
               "recovered queued job is assigned and completed")
         fetched = client(env, "127.0.0.1", port6, "fetch", pending, raw=True)
-        check(fetched.returncode == 0 and fetched.stdout == b"permitted\n",
+        check(fetched.returncode == 0 and fetched.stdout == b"recovered\n",
               "output from recovered queued job is fetchable")
+        check(wait_finished(env, port6, large) == f"{large} DONE 0" and
+              client(env, "127.0.0.1", port6, "fetch", large, raw=True).stdout == text.encode(),
+              "a multi-record command survives restart and runs byte-for-byte")
         recovery_worker2.stop()
         server6.stop()
-
-    print("== Worker-side independent OFFER rejection")
-    with tempfile.TemporaryDirectory(prefix="offer-mock-") as offer_dir:
-        mock_offers = Path(offer_dir) / "worker.offers"
-        mock_offers.write_text("echo permitted\n")
-        mock_env = os.environ.copy()
-        mock_env["UNIVER_OS_OFFERS_FILE"] = str(mock_offers)
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", 0)); listener.listen(1)
-        mock = Proc([WORKER, "127.0.0.1", str(listener.getsockname()[1])], mock_env)
-        conn, _ = listener.accept(); conn.settimeout(5)
-        try:
-            check(read_line(conn) == "WORKER 1", "Worker registers without command-line offers")
-            conn.sendall(b"OK WORKER\n")
-            check(read_line(conn) == "OFFER echo permitted", "Worker registers exact local OFFER list")
-            conn.sendall(b"OK OFFER\n")
-            check(mock.wait_line(r"registered K=1", timeout=4) is not None, "mock Worker registration complete")
-            conn.sendall(b"JOB rejected-1 123 5 0 echo not-allowed\n")
-            check(read_line(conn) == "REQUEUE rejected-1 123", "Worker independently rejects command absent from OFFER")
-            conn.sendall(b"OK REQUEUE\n")
-        finally:
-            conn.close(); listener.close()
-        check(mock.p.wait(timeout=5) == 1, "mock connection loss is handled after rejection")
 
     print("ALL WORKER/CLIENT INTEGRATION CHECKS PASSED")
 

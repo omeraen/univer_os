@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "protocol.h"
 
 #include <errno.h>
@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -98,29 +99,22 @@ int protocol_send_line(int fd, const char *line)
         errno = EINVAL;
         return -1;
     }
-    if (body_len >= PROTOCOL_FRAME_MAX) {
-        errno = EMSGSIZE;
-        return -1;
-    }
-    if (has_nl) return protocol_send_all(fd, line, len);
-
-    char frame[PROTOCOL_FRAME_MAX];
-    memcpy(frame, line, body_len);
-    frame[body_len] = '\n';
-    return protocol_send_all(fd, frame, body_len + 1);
+    if (protocol_send_all(fd, line, len) < 0) return -1;
+    return has_nl ? 0 : protocol_send_all(fd, "\n", 1);
 }
 
 int protocol_send_frame(int fd, const char *format, ...)
 {
     if (!format) { errno = EINVAL; return -1; }
-    char frame[PROTOCOL_FRAME_MAX + 1];
+    char *frame;
     va_list args;
     va_start(args, format);
-    int n = vsnprintf(frame, sizeof frame, format, args);
+    int n = vasprintf(&frame, format, args);
     va_end(args);
-    if (n < 0) { errno = EINVAL; return -1; }
-    if ((size_t)n > PROTOCOL_FRAME_MAX) { errno = EMSGSIZE; return -1; }
-    return protocol_send_line(fd, frame);
+    if (n < 0) return -1;
+    int rc = protocol_send_line(fd, frame);
+    free(frame);
+    return rc;
 }
 
 /* Reads byte-by-byte up to '\n' without over-reading, so any binary payload
@@ -226,12 +220,10 @@ bool protocol_valid_job_id(const char *id)
 bool protocol_valid_command(const char *command)
 {
     if (!command || !*command) return false;
-    size_t len = strlen(command);
-    if (len > PROTOCOL_COMMAND_MAX) return false;
     return strpbrk(command, "\r\n") == NULL;
 }
 
-int protocol_encode_submit(char *buf, size_t capacity,
+int protocol_encode_submit(char **buf,
                            uint64_t timeout_s, uint64_t priority,
                            const char *command)
 {
@@ -240,15 +232,8 @@ int protocol_encode_submit(char *buf, size_t capacity,
         errno = EINVAL;
         return -1;
     }
-    int n = snprintf(buf, capacity, "SUBMIT %llu %llu %s\n",
-                     (unsigned long long)timeout_s,
-                     (unsigned long long)priority,
-                     command);
-    if (n < 0 || (size_t)n >= capacity) {
-        errno = EMSGSIZE;
-        return -1;
-    }
-    return n;
+    return asprintf(buf, "SUBMIT %llu %llu %s\n",
+                    (unsigned long long)timeout_s, (unsigned long long)priority, command);
 }
 
 int protocol_encode_job_verb(char *buf, size_t capacity,

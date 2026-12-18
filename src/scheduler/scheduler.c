@@ -110,8 +110,7 @@ static void free_list(queued_job_t *job)
     }
 }
 
-static sched_result_t take_locked(scheduler_t *s, sched_selection_t *out,
-                                  sched_eligible_fn eligible, void *context)
+static sched_result_t take_locked(scheduler_t *s, sched_selection_t *out)
 {
     if (s->stopped)
         return SCHED_STOPPED;
@@ -125,23 +124,19 @@ static sched_result_t take_locked(scheduler_t *s, sched_selection_t *out,
      * not need a background polling thread that updates priorities.
      */
     uint64_t now = s->clock_ms(s->clock_context);
-    queued_job_t **best = NULL;
-    unsigned best_priority = 0;
+    queued_job_t **best = &s->queued;
+    unsigned best_priority = aged_priority(s, *best, now);
 
-    for (queued_job_t **link = &s->queued; *link != NULL;
+    for (queued_job_t **link = &s->queued->next; *link != NULL;
          link = &(*link)->next) {
-        if (eligible != NULL && !eligible((*link)->id, context))
-            continue;
         unsigned priority = aged_priority(s, *link, now);
-        if (best == NULL || priority > best_priority ||
+        if (priority > best_priority ||
             (priority == best_priority && (*link)->order < (*best)->order)) {
             best = link;
             best_priority = priority;
         }
     }
 
-    if (best == NULL)
-        return SCHED_NO_WORK;
     queued_job_t *job = *best;
     *best = job->next;
     --s->queued_count;
@@ -291,18 +286,11 @@ sched_result_t scheduler_cancel_queued(scheduler_t *s, const char *job_id)
 
 sched_result_t scheduler_try_take(scheduler_t *s, sched_selection_t *out)
 {
-    return scheduler_try_take_matching(s, NULL, NULL, out);
-}
-
-sched_result_t scheduler_try_take_matching(scheduler_t *s,
-                                          sched_eligible_fn eligible,
-                                          void *context, sched_selection_t *out)
-{
     if (s == NULL || out == NULL)
         return SCHED_INVALID;
 
     pthread_mutex_lock(&s->mutex);
-    sched_result_t result = take_locked(s, out, eligible, context);
+    sched_result_t result = take_locked(s, out);
     pthread_mutex_unlock(&s->mutex);
     return result;
 }
@@ -316,7 +304,7 @@ sched_result_t scheduler_wait_take(scheduler_t *s, sched_selection_t *out)
     sched_result_t result;
 
     /* A wakeup is not a guarantee of work: always recheck the predicate. */
-    while ((result = take_locked(s, out, NULL, NULL)) == SCHED_NO_WORK) {
+    while ((result = take_locked(s, out)) == SCHED_NO_WORK) {
         if (pthread_cond_wait(&s->changed, &s->mutex) != 0) {
             result = SCHED_SYSTEM_ERROR;
             break;

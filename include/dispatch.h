@@ -3,8 +3,6 @@
 
 #include "scheduler.h"
 
-#define DISPATCH_COMMAND_MAX 3968U
-
 typedef struct dispatcher dispatcher_t;
 typedef struct dispatch_worker dispatch_worker_t;
 
@@ -36,7 +34,6 @@ sched_result_t dispatcher_enqueue(dispatcher_t *dispatcher, const char *id,
                                   const char *command);
 sched_result_t dispatcher_register(dispatcher_t *dispatcher, size_t capacity,
                                    dispatch_worker_t **worker);
-sched_result_t dispatcher_offer(dispatch_worker_t *worker, const char *command);
 sched_result_t dispatcher_next(dispatch_worker_t *worker, dispatch_assignment_t *assignment);
 sched_result_t dispatcher_finish(dispatch_worker_t *worker, const char *id,
                                   uint64_t ticket, const char *outcome);

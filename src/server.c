@@ -19,22 +19,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum {
-    MAX_PEERS = 128,
-    FRAME_BYTES = 4096,
-    OUTPUT_MAX_BYTES = 256 * 1024 * 1024
-};
+enum { IO_CHUNK = 4096 };
 
 struct peer {
     int fd;
     bool local, eof, close_after_reply;
     dispatch_worker_t *worker;
-    char input[FRAME_BYTES], output[FRAME_BYTES];
-    size_t used, sent, to_send;
+    char *input, *output;
+    size_t input_capacity, used, sent, to_send;
     uint64_t payload_remaining, payload_ticket;
     int payload_fd;
     char payload_id[64], payload_tmp[128];
@@ -46,9 +43,9 @@ struct peer {
     uint64_t cancel_ticket;
 };
 
-
-
-static struct peer peers[MAX_PEERS];
+static struct peer *peers;
+static struct pollfd *fds;
+static size_t peer_count;
 static volatile sig_atomic_t stopping, wake_fd = -1;
 static int output_dir_fd = -1, journal_fd = -1;
 static char journal_path[PATH_MAX] = "jobs.log";
@@ -82,7 +79,7 @@ static int open_listener(uint16_t port)
     int reuse = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) < 0 ||
         !nonblocking(fd) || bind(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        listen(fd, MAX_PEERS) < 0) {
+        listen(fd, SOMAXCONN) < 0) {
         int saved = errno;
         close(fd);
         errno = saved;
@@ -156,19 +153,21 @@ static void drop(struct peer *p)
     close_payload(p, true);
     if (p->fetch_fd >= 0) close(p->fetch_fd);
     close(p->fd);
+    free(p->input);
+    free(p->output);
     *p = (struct peer){ .fd = -1, .payload_fd = -1, .fetch_fd = -1 };
 }
 
 static void reply(struct peer *p, const char *format, ...)
 {
+    if (p->to_send) { drop(p); return; }
+    char *message;
     va_list args;
     va_start(args, format);
-    int size = vsnprintf(p->output, sizeof p->output, format, args);
+    int size = vasprintf(&message, format, args);
     va_end(args);
-    if (size < 0 || (size_t)size >= sizeof p->output || p->to_send) {
-        drop(p);
-        return;
-    }
+    if (size < 0) { drop(p); return; }
+    p->output = message;
     p->to_send = (size_t)size;
     p->sent = 0;
 }
@@ -254,7 +253,7 @@ static bool begin_payload(struct peer *p, char *rest)
     char *id = word(&rest), *ticket_text = word(&rest), *length_text = word(&rest);
     uint64_t ticket, length;
     if (!p->worker || !valid_id(id) || !number(ticket_text, UINT64_MAX, &ticket) || !ticket ||
-        !number(length_text, OUTPUT_MAX_BYTES, &length) || rest != NULL ||
+        !number(length_text, UINT64_MAX, &length) || rest != NULL ||
         !dispatcher_owns(p->worker, id, ticket)) {
         p->close_after_reply = true;
         reply(p, "ERR OUTPUT\n");
@@ -338,9 +337,7 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
     if (!verb) { reply(p, "ERR VERB\n"); return; }
 
     if (p->worker) {
-        if (!strcmp(verb, "OFFER")) {
-            result_reply(p, dispatcher_offer(p->worker, rest), "OFFER");
-        } else if (!strcmp(verb, "OUTPUT")) {
+        if (!strcmp(verb, "OUTPUT")) {
             (void)begin_payload(p, rest);
         } else if (!strcmp(verb, "FINISH")) {
             handle_finish(d, p->worker, p, rest);
@@ -358,7 +355,12 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
         return;
     }
 
-    if (!strcmp(verb, "WORKER") && number(rest, 256, &value) && value > 0) {
+    if (!strcmp(verb, "WORKER")) {
+        if (!number(rest, 256, &value) || value == 0) {
+            p->close_after_reply = true;
+            reply(p, "ERR INVALID\n");
+            return;
+        }
         sched_result_t result = dispatcher_register(d, (size_t)value, &p->worker);
         if (result == SCHED_OK) printf("worker registered fd=%d K=%" PRIu64 "\n", p->fd, value);
         else p->close_after_reply = true;
@@ -371,23 +373,25 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
         bool submit = !strcmp(verb, "SUBMIT");
         if (!submit && !p->local) { reply(p, "ERR LOCAL_HANDOFF\n"); return; }
         char id_buf[64];
-        char *id = NULL;
-        if (submit) {
-            if (next_job_id == 0) { reply(p, "ERR ID_EXHAUSTED\n"); return; }
-            snprintf(id_buf, sizeof id_buf, "J%ld-%" PRIu64, (long)getpid(), next_job_id++);
-            id = id_buf;
-        } else {
-            id = word(&rest);
-        }
+        char *id = submit ? id_buf : word(&rest);
         char *timeout = word(&rest), *priority = word(&rest);
         uint64_t seconds;
-        if (!valid_id(id) || !number(timeout, UINT_MAX, &seconds) || !seconds ||
+        if ((!submit && !valid_id(id)) || !number(timeout, UINT_MAX, &seconds) || !seconds ||
             !number(priority, SCHED_PRIORITY_MAX, &value) || !rest || !*rest) {
             reply(p, "ERR INVALID\n");
             return;
         }
         dispatch_job_info_t existing;
-        if (dispatcher_get(d, id, &existing) == SCHED_OK) { reply(p, "ERR DUPLICATE\n"); return; }
+        if (submit) {
+            /* Local QUEUE tests can reserve an ID outside the normal sequence. */
+            do {
+                if (next_job_id == 0) { reply(p, "ERR ID_EXHAUSTED\n"); return; }
+                snprintf(id_buf, sizeof id_buf, JOB_ID_PREFIX "%" PRIu64, next_job_id++);
+            } while (dispatcher_get(d, id, &existing) == SCHED_OK);
+        } else if (dispatcher_get(d, id, &existing) == SCHED_OK) {
+            reply(p, "ERR DUPLICATE\n");
+            return;
+        }
         if (jobs_journal_submit(journal_fd, id, (unsigned)seconds, (unsigned)value, rest) < 0) {
             reply(p, "ERR JOURNAL\n");
             return;
@@ -428,12 +432,12 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
         sched_result_t r = dispatcher_cancel(d, rest, &info);
         if (r == SCHED_NOT_FOUND) { reply(p, "ERR NOT FOUND\n"); return; }
         if (r == SCHED_OK && info.state == DISPATCH_FINISHED) {
-            reply(p, "OK CANCELLED\n");
             printf("job cancelled id=%s (queued)\n", rest);
+            reply(p, "OK CANCELLED\n");
             return;
         }
         if (info.state == DISPATCH_RUNNING && info.owner) {
-            for (size_t i = 0; i < MAX_PEERS; ++i) {
+            for (size_t i = 0; i < peer_count; ++i) {
                 if (peers[i].fd >= 0 && peers[i].worker == info.owner) {
                     peers[i].cancel_pending = true;
                     snprintf(peers[i].cancel_id, sizeof peers[i].cancel_id, "%s", rest);
@@ -477,8 +481,8 @@ static void handle_line(dispatcher_t *d, struct peer *p, char *line)
 
 static void process_buffer(dispatcher_t *d, struct peer *p)
 {
-    if (p->to_send) return;
-    if (p->close_after_reply && p->fetch_fd < 0) { drop(p); return; }
+    if (p->to_send || p->fetch_fd >= 0) return;
+    if (p->close_after_reply) { drop(p); return; }
     if (p->eof && p->payload_remaining) { drop(p); return; }
     while (p->used) {
         if (p->payload_remaining) {
@@ -520,7 +524,10 @@ static void process_buffer(dispatcher_t *d, struct peer *p)
         memmove(p->input, p->input + consumed, p->used);
         if (p->to_send) return;
     }
-    if (p->used == sizeof p->input || (p->eof && p->used)) {
+    /* Only submissions can carry an arbitrarily long command. */
+    bool bad_header = p->used >= IO_CHUNK &&
+        (p->worker || (memcmp(p->input, "SUBMIT ", 7) && memcmp(p->input, "QUEUE ", 6)));
+    if (bad_header || (p->eof && p->used)) {
         p->close_after_reply = true;
         reply(p, "ERR FRAME\n");
     } else if (p->eof && !p->used && p->payload_remaining == 0) {
@@ -545,9 +552,17 @@ static bool assign_one(struct peer *p)
 
 static void receive_bytes(struct peer *p)
 {
-    size_t left = sizeof p->input - p->used;
-    if (!left || p->eof || p->close_after_reply) return;
-    ssize_t n = recv(p->fd, p->input + p->used, left, 0);
+    if (p->eof || p->close_after_reply) return;
+    if (p->used == p->input_capacity) {
+        if (p->to_send) return;
+        if (p->input_capacity > SIZE_MAX / 2) { drop(p); return; }
+        size_t capacity = p->input_capacity ? 2 * p->input_capacity : IO_CHUNK;
+        char *input = realloc(p->input, capacity);
+        if (!input) { drop(p); return; }
+        p->input = input;
+        p->input_capacity = capacity;
+    }
+    ssize_t n = recv(p->fd, p->input + p->used, p->input_capacity - p->used, 0);
     if (n > 0) p->used += (size_t)n;
     else if (n == 0) p->eof = true;
     else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) drop(p);
@@ -559,43 +574,34 @@ static void flush_bytes(struct peer *p)
         ssize_t n = send(p->fd, p->output + p->sent, p->to_send - p->sent, MSG_NOSIGNAL);
         if (n > 0) {
             p->sent += (size_t)n;
-            if (p->sent == p->to_send) p->sent = p->to_send = 0;
+            if (p->sent == p->to_send) {
+                free(p->output);
+                p->output = NULL;
+                p->sent = p->to_send = 0;
+            }
         } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
             drop(p);
             return;
         }
     }
     if (!p->to_send && p->fetch_fd >= 0) {
-        if (p->fetch_remaining == 0) {
-            close(p->fetch_fd);
-            p->fetch_fd = -1;
-            if (p->close_after_reply) drop(p);
-            return;
+        /* The socket is nonblocking. Resume a partial transfer on POLLOUT. */
+        if (p->fetch_remaining) {
+            size_t want = p->fetch_remaining < 65536 ? (size_t)p->fetch_remaining : 65536;
+            ssize_t n = sendfile(p->fd, p->fetch_fd, NULL, want);
+            if (n > 0) p->fetch_remaining -= (uint64_t)n;
+            else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            else { drop(p); return; }
         }
-        size_t want = sizeof p->output;
-        if ((uint64_t)want > p->fetch_remaining) want = (size_t)p->fetch_remaining;
-        ssize_t n = read(p->fetch_fd, p->output, want);
-        if (n > 0) {
-            p->fetch_remaining -= (uint64_t)n;
-            p->sent = 0;
-            p->to_send = (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            return;
-        } else {
-            drop(p);
-        }
+        if (!p->fetch_remaining) drop(p);
     }
 }
 
 static void send_pending_cancel(struct peer *p)
 {
     if (!p->worker || !p->cancel_pending || p->to_send) return;
-    int n = snprintf(p->output, sizeof p->output, "CANCEL %s %" PRIu64 "\n",
-                     p->cancel_id, p->cancel_ticket);
-    if (n < 0 || (size_t)n >= sizeof p->output) { drop(p); return; }
-    p->to_send = (size_t)n;
-    p->sent = 0;
     p->cancel_pending = false;
+    reply(p, "CANCEL %s %" PRIu64 "\n", p->cancel_id, p->cancel_ticket);
 }
 
 static void accept_peer(int listener)
@@ -604,49 +610,56 @@ static void accept_peer(int listener)
     socklen_t size = sizeof address;
     int fd = accept(listener, (struct sockaddr *)&address, &size);
     if (fd < 0) return;
-    if (nonblocking(fd)) {
-        for (size_t i = 0; i < MAX_PEERS; ++i) {
-            if (peers[i].fd < 0) {
-                peers[i] = (struct peer){
-                    .fd = fd, .payload_fd = -1, .fetch_fd = -1,
-                    .local = (ntohl(address.sin_addr.s_addr) >> 24) == 127
-                };
-                printf("client connected fd=%d\n", fd);
-                return;
-            }
-        }
-    }
-    close(fd);
-}
+    if (!nonblocking(fd)) { close(fd); return; }
 
+    /* Reuse empty slots. Only grow after processing the current poll events. */
+    size_t i = 0;
+    while (i < peer_count && peers[i].fd >= 0) ++i;
+    if (i == peer_count) {
+        struct pollfd *more_fds = reallocarray(fds, peer_count + 3, sizeof *fds);
+        if (!more_fds) { close(fd); return; }
+        fds = more_fds;
+        struct peer *more_peers = reallocarray(peers, peer_count + 1, sizeof *peers);
+        if (!more_peers) { close(fd); return; }
+        peers = more_peers;
+        ++peer_count;
+    }
+    peers[i] = (struct peer){
+        .fd = fd, .payload_fd = -1, .fetch_fd = -1,
+        .local = (ntohl(address.sin_addr.s_addr) >> 24) == 127
+    };
+    printf("client connected fd=%d\n", fd);
+}
 
 static int serve(dispatcher_t *d, int listener, int wake_read)
 {
-    struct pollfd fds[2 + MAX_PEERS];
+    fds = calloc(2, sizeof *fds);
+    if (!fds) { perror("poll descriptors"); return 1; }
     size_t start = 0;
     while (!stopping) {
-        for (size_t i = 0; i < MAX_PEERS; ++i)
+        for (size_t i = 0; i < peer_count; ++i)
             if (peers[i].fd >= 0) { process_buffer(d, &peers[i]); send_pending_cancel(&peers[i]); }
         size_t first = start;
-        for (size_t n = 0; n < MAX_PEERS; ++n) {
-            size_t i = (first + n) % MAX_PEERS;
-            if (assign_one(&peers[i])) start = (i + 1) % MAX_PEERS;
+        for (size_t n = 0; n < peer_count; ++n) {
+            size_t i = (first + n) % peer_count;
+            if (assign_one(&peers[i])) start = (i + 1) % peer_count;
         }
         fds[0] = (struct pollfd){ .fd = listener, .events = POLLIN };
         fds[1] = (struct pollfd){ .fd = wake_read, .events = POLLIN };
-        for (size_t i = 0; i < MAX_PEERS; ++i) {
+        for (size_t i = 0; i < peer_count; ++i) {
             struct peer *p = &peers[i];
             short events = 0;
-            if (!p->eof && !p->close_after_reply && p->used < sizeof p->input) events |= POLLIN;
+            if (!p->eof && !p->close_after_reply && (!p->to_send || p->used < p->input_capacity))
+                events |= POLLIN;
             if (p->to_send || p->fetch_fd >= 0) events |= POLLOUT;
             fds[2 + i] = (struct pollfd){ .fd = p->fd, .events = events };
         }
-        if (poll(fds, 2 + MAX_PEERS, -1) < 0) {
+        if (poll(fds, 2 + peer_count, -1) < 0) {
             if (errno == EINTR) continue;
             perror("poll"); return 1;
         }
         if (stopping) break;
-        for (size_t i = 0; i < MAX_PEERS; ++i) {
+        for (size_t i = 0; i < peer_count; ++i) {
             struct peer *p = &peers[i];
             short events = fds[2 + i].revents;
             if (p->fd < 0) continue;
@@ -680,6 +693,8 @@ int main(int argc, char **argv)
     int wake[2];
     if (pipe(wake) < 0 || !nonblocking(wake[1])) { perror("shutdown pipe"); return 1; }
     wake_fd = wake[1];
+    /* sendfile() has no MSG_NOSIGNAL flag. A closed client only ends its fetch. */
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) { perror("SIGPIPE"); return 1; }
     struct sigaction action = { .sa_handler = stop_signal };
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) < 0 || sigaction(SIGINT, &action, NULL) < 0) {
@@ -693,14 +708,17 @@ int main(int argc, char **argv)
     }
     dispatcher_t *d = dispatcher_create();
     if (!d) { perror("dispatcher_create"); return 1; }
-    if (recovery_replay(journal_path, d, output_dir_fd) < 0) { fprintf(stderr, "server: journal recovery incomplete\n"); return 1; }
-    for (size_t i = 0; i < MAX_PEERS; ++i)
-        peers[i] = (struct peer){ .fd = -1, .payload_fd = -1, .fetch_fd = -1 };
+    if (recovery_replay(journal_path, d, output_dir_fd, &next_job_id) < 0) {
+        fprintf(stderr, "server: journal recovery incomplete\n");
+        return 1;
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("server: listening on port %u\n", (unsigned)ntohs(address.sin_port));
     int status = serve(d, listener, wake[0]);
     close(listener);
-    for (size_t i = 0; i < MAX_PEERS; ++i) if (peers[i].fd >= 0) drop(&peers[i]);
+    for (size_t i = 0; i < peer_count; ++i) if (peers[i].fd >= 0) drop(&peers[i]);
+    free(peers);
+    free(fds);
     dispatcher_destroy(d);
     wake_fd = -1;
     close(wake[0]); close(wake[1]);

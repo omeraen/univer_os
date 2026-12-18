@@ -26,6 +26,16 @@ static exec_result_t run(const char *cmd, unsigned timeout)
     return r;
 }
 
+static const char *read_text(exec_result_t *result)
+{
+    static char text[1024];
+    if (!result->output) return "";
+    rewind(result->output);
+    size_t n = fread(text, 1, sizeof text - 1, result->output);
+    text[n] = '\0';
+    return text;
+}
+
 static int count_fds(void)
 {
     int n = 0;
@@ -72,7 +82,7 @@ int main(void)
     printf("echo + exit 0\n");
     r = run("echo Hello", 5);
     CHECK(r.outcome == EXEC_EXITED && r.exit_code == 0, "outcome %d code %d", r.outcome, r.exit_code);
-    CHECK(r.output_len == 6 && !strcmp(r.output, "Hello\n"), "output [%s]", r.output);
+    CHECK(r.output_len == 6 && !strcmp(read_text(&r), "Hello\n"), "output [%s]", read_text(&r));
     exec_result_free(&r);
 
     printf("exit 5\n");
@@ -94,16 +104,16 @@ int main(void)
 
     printf("stderr only / stdout+stderr / pipeline\n");
     r = run("echo err >&2", 5);
-    CHECK(!strcmp(r.output, "err\n"), "stderr [%s]", r.output);
+    CHECK(!strcmp(read_text(&r), "err\n"), "stderr [%s]", read_text(&r));
     exec_result_free(&r);
     r = run("echo out; echo err >&2; echo out2", 5);
-    CHECK(!strcmp(r.output, "out\nerr\nout2\n"), "both [%s]", r.output);
+    CHECK(!strcmp(read_text(&r), "out\nerr\nout2\n"), "both [%s]", read_text(&r));
     exec_result_free(&r);
     r = run("echo abc def | tr a-z A-Z | wc -w", 5);
-    CHECK(!strcmp(r.output, "2\n") && r.exit_code == 0, "pipeline [%s]", r.output);
+    CHECK(!strcmp(read_text(&r), "2\n") && r.exit_code == 0, "pipeline [%s]", read_text(&r));
     exec_result_free(&r);
     r = run("echo \"a b  \\\"q\\\" $HOME\" | cat", 5);
-    CHECK(!strncmp(r.output, "a b  \"q\" /", 10), "quoting [%s]", r.output);
+    CHECK(!strncmp(read_text(&r), "a b  \"q\" /", 10), "quoting [%s]", read_text(&r));
     exec_result_free(&r);
 
     printf("signal death / exit code from shell\n");
@@ -117,33 +127,32 @@ int main(void)
     CHECK(r.outcome == EXEC_EXITED && r.exit_code == 127, "code %d", r.exit_code);
     exec_result_free(&r);
 
-    printf("large output (100 MB cap off: 20 MB exact, no deadlock)\n");
+    printf("large output (20 MB exact, no deadlock)\n");
     r = run("head -c 20000000 /dev/zero | tr '\\0' x", 30);
-    CHECK(r.outcome == EXEC_EXITED && r.output_len == 20000000 && !r.output_truncated, "len %zu", r.output_len);
-    CHECK(r.output[0] == 'x' && r.output[r.output_len - 1] == 'x' && r.output[r.output_len] == 0, "content");
+    CHECK(r.outcome == EXEC_EXITED && r.exit_code == 0 && r.output_len == 20000000, "len %zu", r.output_len);
+    CHECK(r.output && fgetc(r.output) == 'x' && fseek(r.output, 19999999, SEEK_SET) == 0 &&
+          fgetc(r.output) == 'x' && fgetc(r.output) == EOF, "content");
     exec_result_free(&r);
-    {
-        exec_job_t *j = exec_job_new("head -c 1000000 /dev/zero", 30);
-        exec_job_set_output_limit(j, 1000);
-        CHECK(exec_job_run(j, &r) == 0 && r.output_len == 1000 && r.output_truncated && r.exit_code == 0,
-              "limit len %zu", r.output_len);
-        CHECK(r.output_len == 1000 && r.output[0] == '\0', "embedded NULs preserved");
-        exec_result_free(&r);
-        exec_job_free(j);
-    }
+
+    printf("binary output with embedded NUL bytes\n");
+    r = run("printf 'a\\000b\\000c'", 5);
+    char binary[5];
+    CHECK(r.output && r.output_len == sizeof binary && fread(binary, 1, sizeof binary, r.output) == sizeof binary &&
+          !memcmp(binary, "a\0b\0c", sizeof binary), "embedded NULs preserved");
+    exec_result_free(&r);
 
     printf("descendants are killed: timeout, cancel, background after exit\n");
     {
         exec_job_t *j = exec_job_new("sleep 300 & echo $! ; sleep 300", 1);
         CHECK(exec_job_run(j, &r) == 0 && r.outcome == EXEC_TIMED_OUT, "outcome %d", r.outcome);
-        pid_t bg = (pid_t)atoi(r.output);
+        pid_t bg = (pid_t)atoi(read_text(&r));
         usleep(100 * 1000);
         CHECK(bg > 1 && !pid_alive(bg), "background child %d survived timeout", (int)bg);
         exec_result_free(&r); exec_job_free(j);
     }
     {
         exec_result_t rr = run("sleep 300 & echo $!", 5); /* shell exits at once */
-        pid_t bg = (pid_t)atoi(rr.output);
+        pid_t bg = (pid_t)atoi(read_text(&rr));
         usleep(100 * 1000);
         CHECK(rr.outcome == EXEC_EXITED && rr.elapsed_ms < 1000, "elapsed %ld", rr.elapsed_ms);
         CHECK(bg > 1 && !pid_alive(bg), "background child %d survived exit", (int)bg);

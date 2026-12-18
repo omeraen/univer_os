@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "recovery.h"
+#include "jobs.h"
 #include "../journal.h"
 
 #include <errno.h>
@@ -118,17 +119,47 @@ static int clean_temporary_outputs(int output_dir_fd)
     return result;
 }
 
-int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_fd)
+int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_fd,
+                    uint64_t *next_id)
 {
-    if (!path || !dispatcher || output_dir_fd < 0) { errno = EINVAL; return -1; }
+    if (!path || !dispatcher || output_dir_fd < 0 || !next_id) { errno = EINVAL; return -1; }
+    *next_id = 1;
     if (clean_temporary_outputs(output_dir_fd) < 0) return -1;
     int fd = journal_read_open(path);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
-    struct replay_job *head = NULL;
+    struct replay_job *head = NULL, **tail = &head;
+    uint64_t highest_id = 0;
     char line[JOURNAL_LINE];
+    char *record = NULL;
+    size_t used = 0, remaining = 0;
     int result = 0;
     while (journal_next(fd, line, sizeof line)) {
         char *rest = line;
+        /* A crash can leave a BEGIN with only some of its PART lines.
+         * The next ordinary record or BEGIN starts afresh. */
+        if (!strncmp(line, "PART ", 5)) {
+            size_t n = strlen(line + 5);
+            if (!n || n > remaining) { remaining = 0; continue; }
+            memcpy(record + used, line + 5, n);
+            used += n;
+            remaining -= n;
+            if (remaining) continue;
+            record[used] = '\0';
+            rest = record;
+        } else {
+            free(record);
+            record = NULL;
+            remaining = 0;
+            if (!strncmp(line, "BEGIN ", 6)) {
+                uint64_t length;
+                if (!parse_number(line + 6, INT_MAX, &length) || !length) continue;
+                record = malloc((size_t)length + 1);
+                if (!record) { result = -1; break; }
+                used = 0;
+                remaining = (size_t)length;
+                continue;
+            }
+        }
         char *verb = field(&rest);
         if (!verb || !rest) continue;
         if (!strcmp(verb, "SUBMIT")) {
@@ -141,7 +172,15 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
             if (!job) { result = -1; break; }
             strcpy(job->id, id); strcpy(job->command, rest);
             job->timeout_s = (unsigned)timeout; job->priority = (unsigned)priority;
-            job->submitted = true; job->next = head; head = job;
+            job->submitted = true;
+            *tail = job;
+            tail = &job->next;
+            /* Legacy IDs remain queryable but do not affect Team 1's counter. */
+            uint64_t serial;
+            const size_t prefix = sizeof JOB_ID_PREFIX - 1;
+            if (!strncmp(id, JOB_ID_PREFIX, prefix) &&
+                parse_number(id + prefix, UINT64_MAX, &serial) && serial > highest_id)
+                highest_id = serial;
         } else if (!strcmp(verb, "FINISH")) {
             char *id = field(&rest);
             struct replay_job *job = id ? find_job(head, id) : NULL;
@@ -154,6 +193,7 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
             if (job) job->dropped = true;
         }
     }
+    free(record);
     journal_read_close(fd);
     if (result == 0) {
         for (struct replay_job *job = head; job; job = job->next) {
@@ -176,5 +216,6 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
         }
     }
     while (head) { struct replay_job *next = head->next; free(head); head = next; }
+    *next_id = highest_id == UINT64_MAX ? 0 : highest_id + 1;
     return result;
 }

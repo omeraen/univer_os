@@ -4,8 +4,8 @@
 #include "dispatch.h"
 
 /* Replay durable admission/completion records. Incomplete attempts are queued
- * again; their uncommitted output files are removed. */
+ * again in submission order. next_id is zero if the counter is exhausted. */
 int recovery_replay(const char *journal_path, dispatcher_t *dispatcher,
-                    int output_directory_fd);
+                    int output_directory_fd, uint64_t *next_id);
 
 #endif

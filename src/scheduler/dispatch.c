@@ -4,14 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BUCKETS = 257, MAX_PENDING_AND_ACTIVE = 4096, MAX_OFFERS = 128 };
+enum { BUCKETS = 257 };
 
-struct offer { struct offer *next; char command[]; };
 struct dispatch_worker {
     dispatcher_t *dispatcher;
     struct dispatch_worker *next;
-    size_t capacity, active, offer_count;
-    struct offer *offers;
+    size_t capacity, active;
 };
 struct job {
     struct job *next;
@@ -28,7 +26,7 @@ struct job {
 struct dispatcher {
     scheduler_t *queue;
     dispatch_worker_t *workers;
-    size_t total_capacity, active_jobs;
+    size_t total_capacity;
     struct job *buckets[BUCKETS];
 };
 
@@ -45,8 +43,7 @@ static struct job **job_link(dispatcher_t *d, const char *id)
 
 static bool valid_command(const char *command)
 {
-    return command && *command && strlen(command) <= DISPATCH_COMMAND_MAX &&
-           strpbrk(command, "\r\n") == NULL;
+    return command && *command && strpbrk(command, "\r\n") == NULL;
 }
 
 static bool valid_outcome(const char *outcome)
@@ -85,7 +82,6 @@ sched_result_t dispatcher_enqueue(dispatcher_t *d, const char *id,
         return SCHED_INVALID;
     struct job **link = job_link(d, id);
     if (*link) return SCHED_DUPLICATE;
-    if (d->active_jobs == MAX_PENDING_AND_ACTIVE) return SCHED_BUSY;
     struct job *job = calloc(1, sizeof *job + strlen(command) + 1);
     if (!job) return SCHED_NO_MEMORY;
     sched_result_t result = scheduler_enqueue(d->queue, id, priority);
@@ -95,7 +91,6 @@ sched_result_t dispatcher_enqueue(dispatcher_t *d, const char *id,
     job->timeout_s = timeout_s;
     job->state = DISPATCH_QUEUED;
     *link = job;
-    ++d->active_jobs;
     return SCHED_OK;
 }
 
@@ -116,41 +111,12 @@ sched_result_t dispatcher_register(dispatcher_t *d, size_t capacity,
     return SCHED_OK;
 }
 
-static bool offers(const dispatch_worker_t *w, const char *command)
-{
-    for (const struct offer *o = w->offers; o; o = o->next)
-        if (strcmp(o->command, command) == 0) return true;
-    return false;
-}
-
-sched_result_t dispatcher_offer(dispatch_worker_t *w, const char *command)
-{
-    if (!w || !valid_command(command)) return SCHED_INVALID;
-    if (offers(w, command)) return SCHED_OK;
-    if (w->offer_count == MAX_OFFERS) return SCHED_BUSY;
-    struct offer *o = malloc(sizeof *o + strlen(command) + 1);
-    if (!o) return SCHED_NO_MEMORY;
-    strcpy(o->command, command);
-    o->next = w->offers;
-    w->offers = o;
-    ++w->offer_count;
-    return SCHED_OK;
-}
-
-static bool eligible(const char *id, void *context)
-{
-    dispatch_worker_t *w = context;
-    struct job *job = *job_link(w->dispatcher, id);
-    return job && job->state == DISPATCH_QUEUED && offers(w, job->command);
-}
-
 sched_result_t dispatcher_next(dispatch_worker_t *w, dispatch_assignment_t *assignment)
 {
     if (!w || !assignment) return SCHED_INVALID;
-    if (w->active >= w->capacity || !w->offers) return SCHED_NO_WORK;
+    if (w->active >= w->capacity) return SCHED_NO_WORK;
     sched_selection_t selection;
-    sched_result_t result = scheduler_try_take_matching(w->dispatcher->queue,
-                                                         eligible, w, &selection);
+    sched_result_t result = scheduler_try_take(w->dispatcher->queue, &selection);
     if (result != SCHED_OK) return result;
     struct job *job = *job_link(w->dispatcher, selection.job_id);
     if (!job) { (void)scheduler_requeue(w->dispatcher->queue, selection.ticket); return SCHED_SYSTEM_ERROR; }
@@ -182,7 +148,6 @@ sched_result_t dispatcher_finish(dispatch_worker_t *w, const char *id,
         job->cancel_requested = false;
         snprintf(job->outcome, sizeof job->outcome, "%s", outcome);
         if (w->active) --w->active;
-        if (d->active_jobs) --d->active_jobs;
     }
     return result;
 }
@@ -260,7 +225,6 @@ sched_result_t dispatcher_cancel(dispatcher_t *d, const char *id,
         if (r != SCHED_OK) return r;
         job->state = DISPATCH_FINISHED;
         strcpy(job->outcome, "CANCELLED");
-        if (d->active_jobs) --d->active_jobs;
         fill_info(job, info);
         return SCHED_OK;
     }
@@ -299,7 +263,6 @@ void dispatcher_disconnect(dispatch_worker_t *w)
     dispatch_worker_t **link = &d->workers;
     while (*link && *link != w) link = &(*link)->next;
     if (*link) *link = w->next;
-    while (w->offers) { struct offer *n = w->offers->next; free(w->offers); w->offers = n; }
     free(w);
 }
 

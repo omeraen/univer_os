@@ -7,7 +7,6 @@
 
 enum {
     PROTOCOL_FRAME_MAX = 4096,
-    PROTOCOL_COMMAND_MAX = 3968,
     PROTOCOL_JOB_ID_MAX = 64,
     PROTOCOL_PRIORITY_MAX = 9
 };
@@ -29,8 +28,8 @@ bool protocol_parse_uint(const char *text, uint64_t max, uint64_t *out);
 bool protocol_valid_job_id(const char *id);
 bool protocol_valid_command(const char *command);
 
-/* Client wire request encoders (write LF-terminated frame into buf). */
-int protocol_encode_submit(char *buf, size_t capacity,
+/* Caller frees the LF-terminated submission returned in *buf. */
+int protocol_encode_submit(char **buf,
                            uint64_t timeout_s, uint64_t priority,
                            const char *command);
 int protocol_encode_job_verb(char *buf, size_t capacity,

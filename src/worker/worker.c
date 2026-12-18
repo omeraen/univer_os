@@ -20,10 +20,7 @@
 
 enum {
     MAX_CAPACITY = 256,
-    MAX_OFFERS = 128,
-    MAX_COMMAND = 3968,
     FRAME_BYTES = 4096,
-    READ_BUF = 8192,
     REPLY_RING = 2048,
     JOB_ID_MAX = 64,
     TICKET_MAX = 24,
@@ -49,8 +46,8 @@ typedef struct job {
     struct job *next;
 } job_t;
 
-typedef enum { REQ_WORKER, REQ_OFFER, REQ_OUTPUT, REQ_FINISH, REQ_REQUEUE } req_kind_t;
-static const char *const req_tag[] = { "WORKER", "OFFER", "OUTPUT", "FINISH", "REQUEUE" };
+typedef enum { REQ_OUTPUT, REQ_FINISH, REQ_REQUEUE } req_kind_t;
+static const char *const req_tag[] = { "OUTPUT", "FINISH", "REQUEUE" };
 
 typedef struct worker worker_t;
 typedef struct { worker_t *worker; unsigned index; } thread_arg_t;
@@ -58,8 +55,6 @@ typedef struct { worker_t *worker; unsigned index; } thread_arg_t;
 struct worker {
     int sock, wake_rd, wake_wr;
     unsigned capacity;
-    char **offers;
-    size_t offer_count;
 
     pthread_mutex_t send_lock;
     unsigned char replies[REPLY_RING];
@@ -78,9 +73,8 @@ struct worker {
     thread_arg_t args[MAX_CAPACITY];
     unsigned started;
 
-    char rbuf[READ_BUF];
-    size_t rlen;
-    int registration_pending;
+    char *rbuf;
+    size_t rlen, rcap, consumed;
 };
 
 static void logf_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -168,7 +162,7 @@ static int send_request(worker_t *w, req_kind_t kind, const char *format, ...)
     return rc;
 }
 
-static int send_output(worker_t *w, const job_t *job, const char *data, size_t length)
+static int send_output(worker_t *w, const job_t *job, FILE *output, size_t length)
 {
     char header[FRAME_BYTES];
     int n = snprintf(header, sizeof header, "OUTPUT %s %s %zu\n", job->id, job->ticket, length);
@@ -184,7 +178,14 @@ static int send_output(worker_t *w, const job_t *job, const char *data, size_t l
     }
     w->replies[(w->reply_head + w->reply_count++) % REPLY_RING] = REQ_OUTPUT;
     int rc = write_all(w->sock, header, (size_t)n);
-    if (rc == 0 && length) rc = write_all(w->sock, data, length);
+    char chunk[65536];
+    while (rc == 0 && length) {
+        size_t want = length < sizeof chunk ? length : sizeof chunk;
+        size_t got = fread(chunk, 1, want, output);
+        if (!got) { errno = EIO; rc = -1; break; }
+        rc = write_all(w->sock, chunk, got);
+        length -= got;
+    }
     if (rc < 0) w->reply_count--;
     int saved = errno;
     pthread_mutex_unlock(&w->send_lock);
@@ -286,9 +287,7 @@ static void run_job(worker_t *w, const job_t *job, exec_job_t *exec_job, unsigne
     printf("worker: start id=%s ticket=%s timeout=%u priority=%u cmd=%s\n",
            job->id, job->ticket, job->timeout_s, job->priority, job->command);
     exec_result_t result;
-    bool have_result = false;
     if (exec_job && exec_job_run(exec_job, &result) == 0) {
-        have_result = true;
         format_outcome(&result, outcome, sizeof outcome);
         pthread_mutex_lock(&w->lock);
         bool shutdown_kill = w->graceful && w->shutdown_kill[slot];
@@ -296,14 +295,8 @@ static void run_job(worker_t *w, const job_t *job, exec_job_t *exec_job, unsigne
         pthread_mutex_unlock(&w->lock);
         if (shutdown_kill && result.outcome == EXEC_CANCELLED)
             snprintf(outcome, sizeof outcome, "KILLED SIGNAL 9");
-        printf("worker: output id=%s ticket=%s bytes=%zu%s\n", job->id, job->ticket,
-               result.output_len, result.output_truncated ? " (truncated)" : "");
+        printf("worker: output id=%s ticket=%s bytes=%zu\n", job->id, job->ticket, result.output_len);
         if (!disconnected) {
-            if (result.output_truncated) {
-                /* The executor explicitly reports truncation; never claim a
-                 * successful complete result when bytes were discarded. */
-                snprintf(outcome, sizeof outcome, "DONE 125");
-            }
             if (send_output(w, job, result.output, result.output_len) < 0) {
                 logf_err("cannot send OUTPUT for id=%s: %s", job->id, strerror(errno));
                 connection_lost(w);
@@ -317,7 +310,7 @@ static void run_job(worker_t *w, const job_t *job, exec_job_t *exec_job, unsigne
         }
         exec_result_free(&result);
     } else {
-        logf_err("cannot run id=%s: %s", job->id, strerror(errno));
+        logf_err("execution or output capture failed for id=%s: %s", job->id, strerror(errno));
         snprintf(outcome, sizeof outcome, "DONE %d", LAUNCH_FAILED_EXIT);
         pthread_mutex_lock(&w->lock);
         bool disconnected = w->disconnected;
@@ -328,7 +321,6 @@ static void run_job(worker_t *w, const job_t *job, exec_job_t *exec_job, unsigne
                 connection_lost(w);
         }
     }
-    (void)have_result;
 }
 
 static void *job_thread(void *argument)
@@ -382,7 +374,8 @@ static job_t *parse_job(char *args)
     char *id = next_field(&rest), *ticket = next_field(&rest),
          *timeout = next_field(&rest), *priority = next_field(&rest);
     uint64_t t, ticket_value, prio;
-    if (!id || !ticket || !timeout || !priority || !rest || !*rest) return NULL;
+    if (!id || !ticket || !timeout || !priority || !rest || !*rest ||
+        strpbrk(rest, "\r\n")) return NULL;
     if (strlen(id) >= JOB_ID_MAX || strlen(ticket) >= TICKET_MAX ||
         !parse_uint(ticket, UINT64_MAX, &ticket_value) || ticket_value == 0 ||
         !parse_uint(timeout, UINT_MAX, &t) || t == 0 ||
@@ -396,13 +389,6 @@ static job_t *parse_job(char *args)
     return job;
 }
 
-static bool is_offered(worker_t *w, const char *command)
-{
-    for (size_t i = 0; i < w->offer_count; ++i)
-        if (strcmp(w->offers[i], command) == 0) return true;
-    return false;
-}
-
 static bool handle_job_line(worker_t *w, char *line)
 {
     job_t *job = parse_job(line + 4);
@@ -411,13 +397,6 @@ static bool handle_job_line(worker_t *w, char *line)
          * makes the server release and requeue every ticket owned by it. */
         logf_err("malformed JOB frame; dropping connection to release reservations");
         connection_lost(w);
-        return true;
-    }
-    if (!is_offered(w, job->command)) {
-        logf_err("refusing unoffered command for id=%s", job->id);
-        if (send_request(w, REQ_REQUEUE, "REQUEUE %s %s\n", job->id, job->ticket) < 0)
-            connection_lost(w);
-        free_job(job);
         return true;
     }
     pthread_mutex_lock(&w->lock);
@@ -515,24 +494,37 @@ static bool handle_line(worker_t *w, char *line)
         logf_err("reply \"%.40s\" does not match request %s", line, req_tag[kind]);
         return false;
     }
-    if (kind == REQ_WORKER || kind == REQ_OFFER) w->registration_pending--;
     return true;
 }
 
 typedef enum { LINE_OK, LINE_EOF, LINE_STOP, LINE_ERROR } line_status_t;
 
-static line_status_t read_frame(worker_t *w, char *line, size_t line_size, bool draining)
+/* The returned line lives in the receive buffer until the next call. */
+static line_status_t read_frame(worker_t *w, char **line, bool draining)
 {
+    if (w->consumed) {
+        w->rlen -= w->consumed;
+        memmove(w->rbuf, w->rbuf + w->consumed, w->rlen);
+        w->consumed = 0;
+    }
+    size_t scanned = 0;
     for (;;) {
-        char *nl = memchr(w->rbuf, '\n', w->rlen);
+        char *nl = w->rlen > scanned ? memchr(w->rbuf + scanned, '\n', w->rlen - scanned) : NULL;
         if (nl) {
-            size_t n = (size_t)(nl - w->rbuf);
-            if (n >= line_size) { logf_err("frame longer than %d bytes", FRAME_BYTES); return LINE_ERROR; }
-            memcpy(line, w->rbuf, n); line[n] = '\0';
-            w->rlen -= n + 1; memmove(w->rbuf, nl + 1, w->rlen);
+            *nl = '\0';
+            *line = w->rbuf;
+            w->consumed = (size_t)(nl - w->rbuf) + 1;
             return LINE_OK;
         }
-        if (w->rlen == sizeof w->rbuf) { logf_err("frame too long"); return LINE_ERROR; }
+        scanned = w->rlen;
+        if (w->rlen == w->rcap) {
+            if (w->rcap > SIZE_MAX / 2) return LINE_ERROR;
+            size_t capacity = w->rcap ? w->rcap * 2 : FRAME_BYTES;
+            char *buf = realloc(w->rbuf, capacity);
+            if (!buf) { logf_err("out of memory"); return LINE_ERROR; }
+            w->rbuf = buf;
+            w->rcap = capacity;
+        }
         if (!draining && (g_signal || is_stopping(w))) return LINE_STOP;
         struct pollfd fds[2] = {
             { .fd = w->sock, .events = POLLIN },
@@ -544,7 +536,7 @@ static line_status_t read_frame(worker_t *w, char *line, size_t line_size, bool 
         }
         if (!draining && (fds[1].revents & POLLIN)) return LINE_STOP;
         if (fds[0].revents) {
-            ssize_t n = recv(w->sock, w->rbuf + w->rlen, sizeof w->rbuf - w->rlen, 0);
+            ssize_t n = recv(w->sock, w->rbuf + w->rlen, w->rcap - w->rlen, 0);
             if (n > 0) {
                 if (memchr(w->rbuf + w->rlen, '\0', (size_t)n)) { logf_err("NUL byte in protocol frame"); return LINE_ERROR; }
                 w->rlen += (size_t)n;
@@ -556,89 +548,19 @@ static line_status_t read_frame(worker_t *w, char *line, size_t line_size, bool 
     }
 }
 
-static int await_registration(worker_t *w)
-{
-    char line[FRAME_BYTES];
-    while (w->registration_pending > 0) {
-        line_status_t st = read_frame(w, line, sizeof line, false);
-        if (st != LINE_OK || !handle_line(w, line)) return -1;
-    }
-    return 0;
-}
-
 static int register_worker(worker_t *w)
 {
-    w->registration_pending = 1;
-    if (send_request(w, REQ_WORKER, "WORKER %u\n", w->capacity) < 0 || await_registration(w) < 0)
+    char line[FRAME_BYTES];
+    int n = snprintf(line, sizeof line, "WORKER %u\n", w->capacity);
+    if (n < 0 || (size_t)n >= sizeof line || write_all(w->sock, line, (size_t)n) < 0)
         return -1;
-    for (size_t i = 0; i < w->offer_count; ++i) {
-        w->registration_pending = 1;
-        if (send_request(w, REQ_OFFER, "OFFER %s\n", w->offers[i]) < 0 || await_registration(w) < 0)
-            return -1;
-    }
-    return 0;
-}
-
-static int validate_command(const char *command, size_t index)
-{
-    size_t len = strlen(command);
-    if (len == 0 || len > MAX_COMMAND || strpbrk(command, "\r\n")) {
-        logf_err("invalid OFFER #%zu (must be 1..%d bytes, no line breaks)", index, MAX_COMMAND);
+    char *response;
+    if (read_frame(w, &response, false) != LINE_OK) return -1;
+    if (strcmp(response, "OK WORKER") != 0) {
+        logf_err("registration failed: %.80s", response);
         return -1;
     }
     return 0;
-}
-
-static int add_offer(worker_t *w, const char *command)
-{
-    if (w->offer_count == MAX_OFFERS || validate_command(command, w->offer_count + 1) < 0) return -1;
-    for (size_t i = 0; i < w->offer_count; ++i)
-        if (strcmp(w->offers[i], command) == 0) return 0;
-    char *copy = strdup(command);
-    if (!copy) return -1;
-    w->offers[w->offer_count++] = copy;
-    return 0;
-}
-
-static int load_offers(worker_t *w, int legacy_count, char **legacy, const char *program)
-{
-    if (legacy_count > 0) {
-        for (int i = 0; i < legacy_count; ++i)
-            if (add_offer(w, legacy[i]) < 0) return -1;
-        return 0;
-    }
-    const char *configured = getenv("UNIVER_OS_OFFERS_FILE");
-    char adjacent[PATH_MAX];
-    const char *path = configured && *configured ? configured : "worker.offers";
-    FILE *file = fopen(path, "r");
-    if (!file && !(configured && *configured) && strchr(program, '/')) {
-        const char *slash = strrchr(program, '/');
-        size_t prefix = (size_t)(slash - program + 1);
-        if (prefix + sizeof "worker.offers" <= sizeof adjacent) {
-            memcpy(adjacent, program, prefix);
-            strcpy(adjacent + prefix, "worker.offers");
-            path = adjacent;
-            file = fopen(path, "r");
-        }
-    }
-    if (!file) {
-        logf_err("cannot open OFFER file '%s': %s", path, strerror(errno));
-        return -1;
-    }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int rc = 0;
-    while ((n = getline(&line, &cap, file)) >= 0) {
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-        if (n == 0 || line[0] == '#') continue;
-        if (add_offer(w, line) < 0) { rc = -1; break; }
-    }
-    if (ferror(file)) rc = -1;
-    free(line);
-    fclose(file);
-    if (rc == 0 && w->offer_count == 0) { logf_err("OFFER file contains no commands"); rc = -1; }
-    return rc;
 }
 
 static int make_cloexec_pipe(int fds[2])
@@ -653,32 +575,19 @@ static void usage(FILE *out, const char *program)
         "Usage: %s <host> <port> [K]\n"
         "       %s --help\n\n"
         "K is the maximum number of concurrent tasks (default 1, range 1..%d).\n"
-        "Supported exact command lines are read from worker.offers, one per line;\n"
-        "set UNIVER_OS_OFFERS_FILE to use another file.\n"
         "Each command is executed by /bin/sh -c. stdout and stderr are captured\n"
         "and transferred to the server before FINISH. SIGINT/SIGTERM stop new work,\n"
         "kill active process groups with SIGKILL and report KILLED SIGNAL 9.\n",
         program, program, MAX_CAPACITY);
 }
 
-static bool parse_cli(int argc, char **argv, uint64_t *port, uint64_t *capacity,
-                      int *legacy_count, char ***legacy)
+static bool parse_cli(int argc, char **argv, uint64_t *port, uint64_t *capacity)
 {
-    if (argc < 3 || !argv[1][0] || !parse_uint(argv[2], 65535, port) || *port == 0)
+    if ((argc != 3 && argc != 4) || !argv[1][0] ||
+        !parse_uint(argv[2], 65535, port) || *port == 0)
         return false;
     *capacity = 1;
-    *legacy_count = 0;
-    *legacy = NULL;
-    if (argc == 3) return true;
-    if (argc == 4) return parse_uint(argv[3], MAX_CAPACITY, capacity) && *capacity > 0;
-    /* Backwards-compatible legacy form; the required form no longer needs it. */
-    if (argc >= 5) {
-        if (!parse_uint(argv[3], MAX_CAPACITY, capacity) || *capacity == 0) return false;
-        *legacy_count = argc - 4;
-        *legacy = argv + 4;
-        return true;
-    }
-    return false;
+    return argc == 3 || (parse_uint(argv[3], MAX_CAPACITY, capacity) && *capacity > 0);
 }
 
 int main(int argc, char **argv)
@@ -688,9 +597,7 @@ int main(int argc, char **argv)
         return 0;
     }
     uint64_t port, capacity;
-    int legacy_count;
-    char **legacy;
-    if (!parse_cli(argc, argv, &port, &capacity, &legacy_count, &legacy)) {
+    if (!parse_cli(argc, argv, &port, &capacity)) {
         usage(stderr, argv[0]);
         return 2;
     }
@@ -699,11 +606,6 @@ int main(int argc, char **argv)
     if (!w) { logf_err("out of memory"); return 1; }
     w->sock = -1;
     w->capacity = (unsigned)capacity;
-    w->offers = calloc(MAX_OFFERS, sizeof *w->offers);
-    if (!w->offers || load_offers(w, legacy_count, legacy, argv[0]) < 0) {
-        logf_err("failed to load supported command list");
-        return 1;
-    }
     int wake[2];
     if (make_cloexec_pipe(wake) < 0) return 1;
     w->wake_rd = wake[0]; w->wake_wr = wake[1];
@@ -724,6 +626,7 @@ int main(int argc, char **argv)
     }
     w->sock = client_connect(argv[1], (int)port);
     (void)fcntl(w->sock, F_SETFD, FD_CLOEXEC);
+    printf("worker: connected to %s:%u, K=%u\n", argv[1], (unsigned)port, w->capacity);
 
     sigset_t blocked, previous;
     sigemptyset(&blocked); sigaddset(&blocked, SIGINT); sigaddset(&blocked, SIGTERM);
@@ -738,10 +641,10 @@ int main(int argc, char **argv)
     (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
 
     if (status == 0 && register_worker(w) == 0) {
-        printf("worker: registered K=%u offers=%zu\n", w->capacity, w->offer_count);
-        char line[FRAME_BYTES];
+        printf("worker: registered K=%u\n", w->capacity);
+        char *line;
         for (;;) {
-            line_status_t st = read_frame(w, line, sizeof line, false);
+            line_status_t st = read_frame(w, &line, false);
             if (st == LINE_EOF) { logf_err("server closed the connection"); status = 1; break; }
             if (st == LINE_ERROR || (st == LINE_OK && !handle_line(w, line))) { status = 1; break; }
             if (st == LINE_STOP) {
@@ -766,8 +669,8 @@ int main(int argc, char **argv)
             unsigned active = w->active_count;
             pthread_mutex_unlock(&w->lock);
             if (active == 0 && expected_count(w) == 0) break;
-            char line[FRAME_BYTES];
-            line_status_t st = read_frame(w, line, sizeof line, true);
+            char *line;
+            line_status_t st = read_frame(w, &line, true);
             if (st == LINE_OK) {
                 if (!handle_line(w, line)) { status = 1; connection_lost(w); break; }
             } else if (st == LINE_EOF || st == LINE_ERROR) {
@@ -788,12 +691,11 @@ int main(int argc, char **argv)
     if (w->sock >= 0) close(w->sock);
     g_wake_fd = -1;
     close(w->wake_rd); close(w->wake_wr);
-    for (size_t i = 0; i < w->offer_count; ++i) free(w->offers[i]);
-    free(w->offers);
     pthread_mutex_destroy(&w->send_lock);
     pthread_mutex_destroy(&w->lock);
     pthread_cond_destroy(&w->work);
     printf("worker: stopped\n");
+    free(w->rbuf);
     free(w);
     return status;
 }

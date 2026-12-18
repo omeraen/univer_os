@@ -75,13 +75,6 @@ sched_result_t scheduler_cancel_queued(scheduler_t *scheduler,
  * The waiting variant sleeps until a label and local capacity are available. */
 sched_result_t scheduler_try_take(scheduler_t *scheduler,
                                   sched_selection_t *selection);
-/* Pick the highest-ranked eligible job for a particular free slot. The
- * predicate runs under the queue mutex and must not block or reenter it. */
-typedef bool (*sched_eligible_fn)(const char *job_id, void *context);
-sched_result_t scheduler_try_take_matching(scheduler_t *scheduler,
-                                          sched_eligible_fn eligible,
-                                          void *context,
-                                          sched_selection_t *selection);
 sched_result_t scheduler_wait_take(scheduler_t *scheduler,
                                    sched_selection_t *selection);
 

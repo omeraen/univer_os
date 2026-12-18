@@ -54,14 +54,6 @@ class Peer:
         self.send(f"FINISH {job.id} {job.ticket} {outcome}")
         self.expect(expected)
 
-    def offer(self, command):
-        self.send("OFFER " + command)
-        self.expect("OK OFFER")
-
-    def barrier(self, command):
-        # Repeating a previously accepted OFFER is an idempotent round trip.
-        self.offer(command)
-
 
 class Service:
     def __init__(self, port, pid, stack):
@@ -74,12 +66,10 @@ class Service:
         self.stack.callback(peer.close)
         return peer
 
-    def worker(self, k, *commands):
+    def worker(self, k):
         peer = self.peer()
         peer.send(f"WORKER {k}")
         peer.expect("OK WORKER")
-        for command in commands:
-            peer.offer(command)
         return peer
 
     def queue(self, job_id, command, priority=0, timeout=10, expected="OK QUEUE"):
@@ -133,46 +123,45 @@ def capacity_and_policy(binary):
             s.queue(job_id, common, priority=priority, timeout=17)
         s.queue("T7-3", common, expected="ERR DUPLICATE")
 
-        a = s.worker(1, common)
+        a = s.worker(1)
         first = a.job()
-        assert (first.id, first.timeout, first.priority, first.command) == ("T7-3", 17, 9, common)
-        a.barrier(common)
-        b = s.worker(2, common)
+        assert (first.id, first.timeout, first.priority, first.command) == ("T7-1", 10, 9, literal)
+        b = s.worker(2)
         second, third = b.job(), b.job()
-        assert (second.id, third.id) == ("T7-4", "T7-5")
-        b.barrier(common)
+        assert (second.id, third.id) == ("T7-3", "T7-4")
+        assert (second.timeout, second.priority, second.command) == (17, 9, common)
         b.finish(first, expected="ERR STALE")
         a.finish(first, outcome="KILLED SIGNAL9", expected="ERR INVALID")
         a.finish(first, outcome="KILLED SIGNAL 9")
-        assert a.job().id == "T7-2"
+        fourth = a.job()
+        assert (fourth.id, fourth.command) == ("T7-5", common)
         a.finish(first, expected="ERR STALE")
 
-        b.offer(literal)
         b.finish(second, outcome="KILLED TIMEOUT")
         last = b.job()
-        assert (last.id, last.command) == ("T7-1", literal)
-        assert len({first.ticket, second.ticket, third.ticket, last.ticket}) == 4
+        assert (last.id, last.command) == ("T7-2", common)
+        assert len({job.ticket for job in (first, second, third, fourth, last)}) == 5
         b.finish(third, outcome="CANCELLED")
+        a.finish(fourth)
+        b.finish(last)
     print("PASS real TCP dispatch, exact command bytes, priority/FIFO, K=1 and K=2, owner checks")
 
 
 def disconnect_and_retry(binary):
     command = "sleep 4"
     with server(binary) as s:
-        a = s.worker(2, command)
+        a = s.worker(2)
         for i in range(2):
             s.queue(f"T7-{i}", command)
         originals = [a.job(), a.job()]
-        b = s.worker(2, "echo own")
+        b = s.worker(2)
         s.queue("T7-own", "echo own")
         own = b.job()
-        b.offer(command)
         a.close()
         for old in originals:
             retried = b.job()
             assert retried.id == old.id and retried.ticket != old.ticket
             b.finish(old, expected="ERR STALE")
-            b.barrier(command)
             b.finish(retried)
         b.finish(own)
     print("PASS disconnect requeues only outstanding tickets, preserves FIFO, rejects stale completions")
@@ -184,6 +173,8 @@ def concurrency_and_framing(binary):
         port = s.port
         slow = s.peer()
         slow.sock.sendall(b"WOR")
+        for _ in range(130):
+            s.peer()  # Keep idle connections open while other peers do work.
         clients = [s.peer() for _ in range(8)]
         for i, client in enumerate(clients):
             client.sock.sendall(f"QUEUE T9-{i} 10 0 ".encode())
@@ -191,9 +182,8 @@ def concurrency_and_framing(binary):
             client.send(command)
         for client in clients:
             client.expect("OK QUEUE")
-        slow.sock.sendall(f"KER 8\nOFFER {command}\n".encode())
+        slow.sock.sendall(b"KER 8\n")
         slow.expect("OK WORKER")
-        slow.expect("OK OFFER")
         jobs = [slow.job() for _ in range(8)]
         assert {j.id for j in jobs} == {f"T9-{i}" for i in range(8)}
         assert len({j.ticket for j in jobs}) == 8
@@ -201,19 +191,21 @@ def concurrency_and_framing(binary):
             slow.finish(job)
         s.queue("T9-invalid", command, priority=10, expected="ERR INVALID")
         s.queue("T9-incomplete", command, timeout=0, expected="ERR INVALID")
-        s.queue("T9-unknown", command + " extra")
-        slow.barrier(command)
-        slow.sock.sendall(b"OFFER " + (b"x" * 4096))
+        s.queue("T9-extra", command + " extra")
+        extra = slow.job()
+        assert (extra.id, extra.command) == ("T9-extra", command + " extra")
+        slow.finish(extra)
+        slow.sock.sendall(b"x" * 4096)
         slow.expect("ERR FRAME")
     with server(binary, port):
         pass
-    print("PASS eight TCP producers, idle and fragmented input, frame limits, SIGTERM and port reuse")
+    print("PASS 130 idle peers, eight TCP producers, fragmented input, invalid header, SIGTERM and port reuse")
 
 
 def fair_free_workers(binary):
     command = "echo balance"
     with server(binary) as s:
-        workers = [s.worker(1, command), s.worker(1, command)]
+        workers = [s.worker(1), s.worker(1)]
         sequence = []
         for i in range(6):
             s.queue(f"T1-{i}", command)
@@ -227,13 +219,13 @@ def fair_free_workers(binary):
             sequence.append(index)
         assert sequence[::2] == [sequence[0]] * 3
         assert sequence[1::2] == [1 - sequence[0]] * 3
-    print("PASS alternating assignments when both compatible workers have free slots")
+    print("PASS alternating assignments when both workers have free slots")
 
 
 def descriptor_cleanup(binary):
     command = "echo count"
     with server(binary) as s:
-        worker = s.worker(1, command)
+        worker = s.worker(1)
         fds = Path(f"/proc/{s.pid}/fd")
         before = len(list(fds.iterdir()))
         for i in range(100):
@@ -241,7 +233,6 @@ def descriptor_cleanup(binary):
             job = worker.job()
             assert job.id == f"T4-{i}"
             worker.finish(job)
-        worker.barrier(command)
         after = len(list(fds.iterdir()))
         assert after == before, (before, after)
     print(f"PASS 100 handoffs and completions, server descriptors {before} before and {after} after")
