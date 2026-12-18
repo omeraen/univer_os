@@ -7,7 +7,7 @@ build=$(mktemp -d "${TMPDIR:-/tmp}/os-scheduler-tests.XXXXXX")
 trap 'rm -rf -- "$build"' EXIT HUP INT TERM
 
 cc=${CC:-cc}
-flags="-O2 -g -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -pthread"
+flags="-O2 -g -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion"
 case ${SANITIZE:-0} in
     0) sanitizer= ;;
     1) sanitizer=address,undefined ;;

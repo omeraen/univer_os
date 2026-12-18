@@ -710,6 +710,7 @@ int main(int argc, char **argv)
     if (!d) { perror("dispatcher_create"); return 1; }
     if (recovery_replay(journal_path, d, output_dir_fd, &next_job_id) < 0) {
         fprintf(stderr, "server: journal recovery incomplete\n");
+        dispatcher_destroy(d);
         return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);

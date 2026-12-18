@@ -72,19 +72,24 @@ class Service:
         peer.expect("OK WORKER")
         return peer
 
-    def queue(self, job_id, command, priority=0, timeout=10, expected="OK QUEUE"):
+    def request(self, line, expected):
         peer = Peer(self.port)
         try:
-            peer.send(f"QUEUE {job_id} {timeout} {priority} {command}")
+            peer.send(line)
             peer.sock.shutdown(socket.SHUT_WR)
             peer.expect(expected)
         finally:
             peer.close()
 
+    def queue(self, job_id, command, priority=0, timeout=10, expected="OK QUEUE"):
+        self.request(f"QUEUE {job_id} {timeout} {priority} {command}", expected)
+
 
 @contextmanager
-def server(binary, port=0):
-    with tempfile.TemporaryFile() as log, tempfile.TemporaryDirectory(prefix="job-runner-") as data_dir, ExitStack() as connections:
+def server(binary, port=0, *, data_dir=None):
+    with tempfile.TemporaryFile() as log, ExitStack() as connections:
+        if data_dir is None:
+            data_dir = connections.enter_context(tempfile.TemporaryDirectory(prefix="job-runner-"))
         env = {**os.environ, "UNIVER_OS_BIND_ADDR": "127.0.0.1",
                "UNIVER_OS_JOURNAL": os.path.join(data_dir, "jobs.log"),
                "UNIVER_OS_OUTPUT_DIR": os.path.join(data_dir, "out")}
@@ -222,6 +227,53 @@ def fair_free_workers(binary):
     print("PASS alternating assignments when both workers have free slots")
 
 
+def journal_replay(binary):
+    with tempfile.TemporaryDirectory(prefix="job-replay-") as data:
+        out = Path(data) / "out"
+        out.mkdir()
+        (out / "T1-8.out").write_bytes(b"stale")
+        (out / "T1-2.out").write_bytes(b"saved")
+        journal = Path(data) / "jobs.log"
+        with journal.open("w") as log:
+            log.write("FINISH T1-8 DONE 1\nDROP T1-8\n"
+                      "SUBMIT T1-8 12 3 echo first\n"
+                      "SUBMIT T1-2 10 9 echo done\n"
+                      "SUBMIT T1-99 10 9 echo dropped\n")
+            for i in range(1000):
+                log.write(f"SUBMIT T7-{i} 10 9 true\n")
+            for i in range(1000):
+                log.write(f"FINISH T7-{i} DONE {i % 256}\n")
+            log.write("SUBMIT T1-8 20 9 echo duplicate\n"
+                      "FINISH T1-8 DONE 256\n"
+                      "FINISH T1-2 DONE 0\nFINISH T1-2 CANCELLED\n"
+                      "DROP T1-99\nSUBMIT T1-99 10 9 echo duplicate\nFINISH T1-99 DONE 0\n"
+                      "SUBMIT T1-4 10 3 echo second\n"
+                      "SUBMIT T1-500 0 1 invalid\n"
+                      "SUBMIT legacy 10 8 echo urgent\n")
+        with server(binary, data_dir=data) as s:
+            assert not (out / "T1-8.out").exists()
+            assert (out / "T1-2.out").read_bytes() == b"saved"
+            s.request("STATUS T1-8", "STATUS QUEUED")
+            s.request("STATUS T1-2", "STATUS FINISHED CANCELLED")
+            s.request("STATUS T1-99", "ERR NOT FOUND")
+            for i in (0, 512, 999):
+                s.request(f"STATUS T7-{i}", f"STATUS FINISHED DONE {i % 256}")
+            s.request("SUBMIT 10 0 echo new", "OK SUBMIT T1-100")
+            worker = s.worker(4)
+            jobs = [worker.job() for _ in range(4)]
+            assert [j.id for j in jobs] == ["legacy", "T1-8", "T1-4", "T1-100"]
+            assert (jobs[1].timeout, jobs[1].priority, jobs[1].command) == (12, 3, "echo first")
+            for job in jobs:
+                worker.finish(job)
+            s.queue("T1-99", "echo reused")
+            assert worker.job().id == "T1-99"
+
+        journal.write_text("SUBMIT T1-18446744073709551615 1 0 true\n")
+        with server(binary, data_dir=data) as s:
+            s.request("SUBMIT 10 0 echo new", "ERR ID_EXHAUSTED")
+    print("PASS journal replay preserves outcomes, DROP, priority/FIFO, output and ID sequence")
+
+
 def descriptor_cleanup(binary):
     command = "echo count"
     with server(binary) as s:
@@ -241,5 +293,5 @@ def descriptor_cleanup(binary):
 if __name__ == "__main__":
     executable = str(Path(sys.argv[1]).resolve())
     for check in (capacity_and_policy, disconnect_and_retry, concurrency_and_framing,
-                  fair_free_workers, descriptor_cleanup):
+                  fair_free_workers, journal_replay, descriptor_cleanup):
         check(executable)

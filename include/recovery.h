@@ -3,8 +3,9 @@
 
 #include "dispatch.h"
 
-/* Replay durable admission/completion records. Incomplete attempts are queued
- * again in submission order. next_id is zero if the counter is exhausted. */
+/* Replay into a fresh dispatcher. Incomplete attempts are queued again in
+ * submission order. next_id is zero if the counter is exhausted. On error
+ * destroy the dispatcher, which may contain partially restored jobs. */
 int recovery_replay(const char *journal_path, dispatcher_t *dispatcher,
                     int output_directory_fd, uint64_t *next_id);
 

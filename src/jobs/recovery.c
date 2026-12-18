@@ -14,15 +14,6 @@
 #include <string.h>
 #include <unistd.h>
 
-struct replay_job {
-    struct replay_job *next;
-    char id[SCHED_JOB_ID_BYTES];
-    unsigned timeout_s, priority;
-    bool submitted, finished, dropped;
-    char outcome[64];
-    char command[];
-};
-
 static bool parse_number(const char *text, uint64_t max, uint64_t *out)
 {
     if (!text || !*text) return false;
@@ -65,13 +56,6 @@ static char *field(char **cursor)
     if (space) *space++ = '\0';
     *cursor = space;
     return start;
-}
-
-static struct replay_job *find_job(struct replay_job *head, const char *id)
-{
-    for (struct replay_job *j = head; j; j = j->next)
-        if (!strcmp(j->id, id)) return j;
-    return NULL;
 }
 
 static bool is_temporary_output_name(const char *name)
@@ -127,7 +111,6 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
     if (clean_temporary_outputs(output_dir_fd) < 0) return -1;
     int fd = journal_read_open(path);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
-    struct replay_job *head = NULL, **tail = &head;
     uint64_t highest_id = 0;
     char line[JOURNAL_LINE];
     char *record = NULL;
@@ -166,15 +149,16 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
             char *id = field(&rest), *timeout_text = field(&rest), *priority_text = field(&rest);
             uint64_t timeout, priority;
             if (!valid_id(id) || !parse_number(timeout_text, UINT_MAX, &timeout) || timeout == 0 ||
-                !parse_number(priority_text, SCHED_PRIORITY_MAX, &priority) || !rest || !*rest ||
-                find_job(head, id)) continue;
-            struct replay_job *job = calloc(1, sizeof *job + strlen(rest) + 1);
-            if (!job) { result = -1; break; }
-            strcpy(job->id, id); strcpy(job->command, rest);
-            job->timeout_s = (unsigned)timeout; job->priority = (unsigned)priority;
-            job->submitted = true;
-            *tail = job;
-            tail = &job->next;
+                !parse_number(priority_text, SCHED_PRIORITY_MAX, &priority) || !rest || !*rest)
+                continue;
+            sched_result_t r = dispatcher_replay_submit(dispatcher, id, (unsigned)timeout,
+                                                        (unsigned)priority, rest);
+            if (r == SCHED_DUPLICATE) continue;
+            if (r != SCHED_OK) {
+                fprintf(stderr, "server: recovery failed for %s (%d)\n", id, (int)r);
+                result = -1;
+                break;
+            }
             /* Legacy IDs remain queryable but do not affect Team 1's counter. */
             uint64_t serial;
             const size_t prefix = sizeof JOB_ID_PREFIX - 1;
@@ -183,39 +167,25 @@ int recovery_replay(const char *path, dispatcher_t *dispatcher, int output_dir_f
                 highest_id = serial;
         } else if (!strcmp(verb, "FINISH")) {
             char *id = field(&rest);
-            struct replay_job *job = id ? find_job(head, id) : NULL;
-            if (job && valid_outcome(rest)) {
-                job->finished = true;
-                snprintf(job->outcome, sizeof job->outcome, "%s", rest);
-            }
+            if (id && valid_outcome(rest)) dispatcher_replay_finish(dispatcher, id, rest);
         } else if (!strcmp(verb, "DROP")) {
-            struct replay_job *job = find_job(head, rest);
-            if (job) job->dropped = true;
+            dispatcher_replay_drop(dispatcher, rest);
         }
     }
     free(record);
     journal_read_close(fd);
-    if (result == 0) {
-        for (struct replay_job *job = head; job; job = job->next) {
-            if (!job->submitted || job->dropped) continue;
-            sched_result_t r;
-            if (job->finished) {
-                r = dispatcher_restore_finished(dispatcher, job->id, job->timeout_s,
-                    job->priority, job->command, job->outcome);
-            } else {
-                char output[80];
-                snprintf(output, sizeof output, "%s.out", job->id);
-                (void)unlinkat(output_dir_fd, output, 0);
-                r = dispatcher_enqueue(dispatcher, job->id, job->timeout_s,
-                    job->priority, job->command);
-            }
-            if (r != SCHED_OK) {
-                fprintf(stderr, "server: recovery failed for %s (%d)\n", job->id, (int)r);
-                result = -1;
-            }
-        }
-    }
-    while (head) { struct replay_job *next = head->next; free(head); head = next; }
     *next_id = highest_id == UINT64_MAX ? 0 : highest_id + 1;
-    return result;
+    if (result < 0) return -1;
+
+    /* Only now is it safe to discard output without a durable FINISH. */
+    const char *id;
+    sched_result_t r;
+    while ((r = dispatcher_replay_next(dispatcher, &id)) == SCHED_OK) {
+        char output[SCHED_JOB_ID_BYTES + sizeof ".out"];
+        snprintf(output, sizeof output, "%s.out", id);
+        (void)unlinkat(output_dir_fd, output, 0);
+    }
+    if (r == SCHED_NO_WORK) return 0;
+    fprintf(stderr, "server: recovery failed for %s (%d)\n", id, (int)r);
+    return -1;
 }

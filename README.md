@@ -20,6 +20,12 @@ the assignment with a unique attempt ticket. Workers execute commands in separat
 process groups, transfer their captured output, and report a terminal outcome.
 The client supports submission, status, cancellation, and result retrieval.
 
+The server's single `poll()` loop owns the dispatcher and scheduler. The
+dispatcher tracks slots per worker and asks the scheduler for a job only when
+a slot is free. The scheduler breaks priority ties in submission order and
+preserves each job's original queue time on retry. Each worker uses POSIX
+threads to run jobs concurrently and synchronizes access to its queue and socket.
+
 ## Build
 
 ```sh
